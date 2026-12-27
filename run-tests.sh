@@ -28,7 +28,9 @@ run_one() {
   local seed=$1 test=$2
   local log="$work/logs/$test-$seed"
   if CRDT_TEST_SEED=$seed timeout 120 emacs -Q --batch -L . -l crdt-durable-test \
-       --eval "(ert-run-tests-batch-and-exit '$test)" > "$log" 2>&1; then
+       --eval "(ert-run-tests-batch-and-exit '$test)" > "$log" 2>&1 &&
+     # ERT doesn't consider it a failure when a test is aborted by `quit'
+     grep -q '^Ran 1 tests, 1 results as expected' "$log"; then
     echo "ok   $test $seed"
   else
     echo "FAIL $test $seed (see $log)"
