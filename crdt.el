@@ -2827,7 +2827,7 @@ Join with DISPLAY-NAME."
                    (crdt--format-message
                     `(hello ,crdt-protocol-version)))
                   network-process)))
-      (cond (existing (crdt-durable-reconnect existing))
+      (cond (existing (crdt-durable-reconnect existing t))
             ((equal url-type "ein")
              (start-session :host (url-host url) :service (url-portspec url)))
             ((equal url-type "eins")

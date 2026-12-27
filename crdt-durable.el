@@ -83,6 +83,7 @@ by character, which may not make sense if the same text was changed twice."
   directory                      ; directory owned by this device
   device                         ; device ID
   ping-timer reconnect-timer
+  needs-password                 ; nil, `missing' or `rejected'
   (attempts 0))
 
 (cl-defstruct (crdt-durable--state (:constructor crdt-durable--make-state))
@@ -627,8 +628,13 @@ DELETED is the deleted text. It's either a string with CRDT IDs, or the result o
 (defun crdt-durable--lighter ()
   "Return the mode line lighter of `crdt-mode'."
   (if (and crdt--durable (crdt-durable--detached-p))
-      (format " CRDT[offline:%d]"
-              (length (crdt-durable--state-pending crdt--durable)))
+      (let ((client (crdt--session-durable crdt--session)))
+        (format " CRDT[offline:%d%s]"
+                (length (crdt-durable--state-pending crdt--durable))
+                (if (and (crdt-durable--client-p client)
+                         (crdt-durable--client-needs-password client))
+                    ", needs password"
+                  "")))
     " CRDT"))
 
 ;;; Server
@@ -1172,7 +1178,8 @@ Return non-nil if we already had an offline copy."
           ;; Same address, different server. This finds out that none of its
           ;; buffers have the epoch we know.
           (setf (crdt-durable--client-server-id client) server-id))
-        (setf (crdt-durable--client-attempts client) 0)
+        (setf (crdt-durable--client-attempts client) 0
+              (crdt-durable--client-needs-password client) nil)
         (dolist (buffer (crdt-durable--buffers session))
           (with-current-buffer buffer
             (setf (crdt-durable--state-failures crdt--durable) 0)
@@ -1358,9 +1365,30 @@ Return nil if SESSION doesn't support that."
     (setf (crdt-durable--client-reconnect-timer client)
           (run-at-time delay nil #'crdt-durable-reconnect session))))
 
-(defun crdt-durable-reconnect (session)
-  "Connect SESSION again now, if it's offline. Doesn't block."
-  (interactive (list (crdt--read-session-maybe 'client)))
+(defun crdt-durable--logged-in-p (session)
+  "Whether client SESSION is connected, and past the handshake."
+  (let ((process (crdt--session-network-process session)))
+    (and process (process-live-p process)
+         (not (process-get process 'crdt-reconnecting)))))
+
+(defun crdt-durable--drop-connection (session)
+  "Close the connection of SESSION, which isn't logged in, without a retry."
+  (let ((process (crdt--session-network-process session)))
+    (when process
+      (set-process-sentinel process #'ignore)
+      (delete-process process)
+      (when (process-buffer process)
+        (kill-buffer (process-buffer process))))))
+
+(defun crdt-durable-reconnect (session &optional ask)
+  "Connect SESSION again now, if it's offline. Doesn't block.
+If ASK is non-nil, as it is interactively, start over if we're still trying to
+log in, and ask for the password if it turns out that we need one."
+  (interactive (list (crdt--read-session-maybe 'client) t))
+  (when (and ask (crdt-durable--client-p (crdt--session-durable session))
+             (not (crdt-durable--logged-in-p session)))
+    (crdt-durable--drop-connection session)
+    (setf (crdt-durable--client-needs-password (crdt--session-durable session)) nil))
   (let* ((client (crdt--session-durable session))
          (process (crdt--session-network-process session))
          (contacts (crdt--session-contact-table session))
@@ -1387,6 +1415,7 @@ Return nil if SESSION doesn't support that."
                         :plist (list 'crdt-session session
                                      'crdt-client t
                                      'crdt-reconnecting t
+                                     'crdt-may-ask ask
                                      'crdt-last-heard (float-time))
                         (when (equal (url-type url) "eins")
                           (list :tls-parameters
@@ -1406,29 +1435,71 @@ Return nil if SESSION doesn't support that."
   (when (process-get process 'crdt-reconnecting)
     (crdt--send-string process (crdt--format-message `(hello ,crdt-protocol-version)))))
 
+(defun crdt-durable--find-password (session rejected)
+  "Look up the password for SESSION, or ask the user. Return nil if they quit.
+REJECTED means that the server didn't accept the last one."
+  (let* ((url (crdt--session-url session))
+         (host (url-host url))
+         (port (url-portspec url))
+         (password
+          (or (and (not rejected)
+                   (require 'auth-source nil t)
+                   (with-demoted-errors "CRDT: %S"
+                     (auth-source-pick-first-password
+                      :host host :port (format "%s" port) :user "crdt")))
+              (read-passwd (format "%sPassword for %s:%s: "
+                                   (if rejected "The server rejected the password. " "")
+                                   host port)))))
+    (and password (not (string-empty-p password)) password)))
+
+(defun crdt-durable--need-password (session reason ask)
+  "Stop trying to connect SESSION until there's a password.
+REASON is `missing' or `rejected'. Ask for one if ASK is non-nil."
+  (let ((client (crdt--session-durable session)))
+    (when (and (memq session crdt--session-list) (crdt-durable--client-p client))
+      (setf (crdt-durable--client-needs-password client) reason)
+      (crdt-durable--drop-connection session)
+      (dolist (buffer (crdt-durable--buffers session))
+        (with-current-buffer buffer (force-mode-line-update)))
+      (let ((password (and ask
+                           ;; timers normally can't be interrupted
+                           (let ((inhibit-quit nil))
+                             (condition-case nil
+                                 (crdt-durable--find-password
+                                  session (eq reason 'rejected))
+                               (quit nil))))))
+        (cond
+         ;; the session may have been stopped or logged in while we were asking
+         ((not (and (memq session crdt--session-list)
+                    (crdt-durable--client-needs-password client))))
+         (password
+          (setf (crdt--session-password session) password)
+          (crdt-durable-reconnect session t))
+         (t
+          (message "%s %s, working offline. Connect again to enter it"
+                   (crdt--session-urlstr session)
+                   (if (eq reason 'rejected) "rejected the password" "needs a password"))))))))
+
 (defun crdt-durable--get-password ()
   "Return a copy of the password for the current session, or nil.
-Only ask the user if they're the one who started connecting."
+When reconnecting, only use the one we remember. Looking it up could make a
+password manager ask for something while the user is busy with something else."
   (let* ((session crdt--session)
-         (rejected (process-get crdt--process 'crdt-password-sent))
-         (host (process-contact crdt--process :host))
-         (port (process-contact crdt--process :service)))
+         (rejected (process-get crdt--process 'crdt-password-sent)))
     (when rejected (setf (crdt--session-password session) nil))
     (process-put crdt--process 'crdt-password-sent t)
-    (let ((password
-           (or (crdt--session-password session)
-               (and (not rejected)
-                    (require 'auth-source nil t)
-                    (auth-source-pick-first-password
-                     :host host :port (format "%s" port) :user "crdt"))
-               (if (process-get crdt--process 'crdt-reconnecting)
-                   (progn (message "No password for %s, use `crdt-disconnect' and `crdt-connect'"
-                                   (crdt--session-urlstr session))
-                          nil)
-                 (read-passwd (format "Password for %s:%s: " host port))))))
-      (setf (crdt--session-password session) password)
-      ;; computing the response wipes the string
-      (and password (copy-sequence password)))))
+    (cond
+     ((crdt--session-password session))
+     ((process-get crdt--process 'crdt-reconnecting)
+      ;; not from within the process filter
+      (run-at-time 0 nil #'crdt-durable--need-password session
+                   (if rejected 'rejected 'missing)
+                   (process-get crdt--process 'crdt-may-ask)))
+     (t (setf (crdt--session-password session)
+              (crdt-durable--find-password session rejected))))
+    ;; computing the response wipes the string
+    (and (crdt--session-password session)
+         (copy-sequence (crdt--session-password session)))))
 
 (defun crdt-durable--existing-session (url)
   "Return the durable client session connected to URL, or nil."
@@ -1476,7 +1547,7 @@ It's merged once the server can be reached, which we'll keep trying."
                                         :url (url-generic-parse-url url)))
       (crdt-durable--make-session-client session (plist-get copy :server-id))
       (push session crdt--session-list)
-      (crdt-durable-reconnect session))
+      (crdt-durable-reconnect session (called-interactively-p 'any)))
     (let* ((table (crdt--session-buffer-table session))
            (buffer (gethash name table)))
       (unless (and buffer (buffer-live-p buffer))
@@ -1493,24 +1564,30 @@ It's merged once the server can be reached, which we'll keep trying."
 ;;;###autoload
 (defun crdt-durable-connect (url &optional password)
   "Connect to the durable server at URL, using PASSWORD if it wants one.
-If there are offline copies of its buffers, open them. In that case this
-doesn't wait for the server, and also works when it can't be reached. Calling
-this again reconnects. Return the session."
+If that's nil and there's no other way to get it, ask for it.
+
+If there are offline copies of the server's buffers, open them. In that case
+this doesn't wait for the server, and also works when it can't be reached.
+Calling this again reconnects, using the new PASSWORD. Return the session."
   (let* ((url (url-recreate-url (url-generic-parse-url url)))
-         (session (crdt-durable--existing-session url))
-         (copies (and (not session)
-                      (cl-remove-if-not (lambda (copy) (equal url (plist-get copy :url)))
-                                        (crdt-offline--copies)))))
-    (dolist (copy copies)
-      (crdt-offline-open url (plist-get copy :name)))
-    (if copies
-        (let ((crdt--session (crdt-durable--existing-session url)))
-          (setq session crdt--session)
-          (crdt-list-buffers))
-      (setq session (crdt-connect url crdt-default-name)))
-    ;; The server hasn't asked for it yet, Emacs has to be idle for that
-    (when password
-      (setf (crdt--session-password session) (copy-sequence password)))
+         (session (crdt-durable--existing-session url)))
+    (unless session
+      (dolist (copy (crdt-offline--copies))
+        (when (equal url (plist-get copy :url))
+          (crdt-offline-open url (plist-get copy :name))))
+      (setq session (crdt-durable--existing-session url)))
+    (if (not session)
+        (progn
+          (setq session (crdt-connect url crdt-default-name))
+          ;; it's asked for once Emacs is idle
+          (when password
+            (setf (crdt--session-password session) (copy-sequence password))))
+      (unless (crdt-durable--logged-in-p session)
+        (when password
+          (setf (crdt--session-password session) (copy-sequence password)))
+        (crdt-durable-reconnect session t))
+      (let ((crdt--session session))
+        (crdt-list-buffers)))
     session))
 
 (provide 'crdt-durable)

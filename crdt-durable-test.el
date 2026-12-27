@@ -179,10 +179,10 @@
                   (buffer-string))
                 crdt-test--blocking-calls))))
 
-(define-advice crdt-durable-reconnect (:around (function session) test)
+(define-advice crdt-durable-reconnect (:around (function session &optional ask) test)
   (if (memq session crdt-test--blocked)
       (crdt-durable--schedule-reconnect session)
-    (funcall function session)))
+    (funcall function session ask)))
 
 (defun crdt-test--disconnect (client)
   "Cut the connection of CLIENT, and don't let it reconnect."
@@ -215,7 +215,8 @@
   "Open the offline copy of CLIENT after a crash.
 Don't let it connect if BLOCKED."
   (let ((crdt-offline-directory (crdt-test-client-directory client)))
-    (cl-letf (((symbol-function 'crdt-durable-reconnect) #'crdt-durable--schedule-reconnect))
+    (cl-letf (((symbol-function 'crdt-durable-reconnect) 
+                (lambda (session &rest _) (crdt-durable--schedule-reconnect session))))
       (setf (crdt-test-client-buffer client)
             (crdt-offline-open (crdt-test--url) "shared.org")))
     (setf (crdt-test-client-session client)
@@ -821,6 +822,76 @@ Do them one at a time, so that the IDs are like those from actual editing."
         (crdt-test--insert a 1 "still ")
         (crdt-test--start-server "hunter2")
         (should (equal (crdt-test--converge (list a)) "still very secret\n"))))))
+
+(defun crdt-test--lighter (client)
+  (with-current-buffer (crdt-test-client-buffer client) (crdt-durable--lighter)))
+
+(defmacro crdt-test--with-restarted-client (lookups prompts &rest body)
+  "Run BODY with a client `a' which restarted and doesn't know the password.
+Count uses of auth-source in LOOKUPS. Collect prompts in PROMPTS, and answer them
+with the variable `answer', where nil means to quit."
+  (declare (indent 2))
+  `(crdt-test--with-server ("secret\n" "hunter2")
+     (let ((,lookups 0) (,prompts nil) (answer "hunter2") a)
+       (cl-letf (((symbol-function 'read-passwd)
+                  (lambda (prompt &rest _)
+                    (push prompt ,prompts)
+                    (if answer (copy-sequence answer) (signal 'quit nil))))
+                 ((symbol-function 'auth-source-pick-first-password)
+                  (lambda (&rest _) (cl-incf ,lookups) nil)))
+         (setq a (crdt-test--new-client "a"))
+         (crdt-test--crash a)
+         (setq ,lookups 0 ,prompts nil)
+         (crdt-test--restart a)
+         (let ((crdt-offline-directory (crdt-test-client-directory a)))
+           ,@body)))))
+
+(ert-deftest crdt-test-missing-password ()
+  "Without a password, wait for the user, and don't bother them."
+  (crdt-test--with-restarted-client lookups prompts
+    (crdt-test--wait "the mode line"
+                     (lambda () (string-search "needs password" (crdt-test--lighter a))))
+    (crdt-test--insert a 1 "very ")
+    (crdt-test--settle 0.5)
+    (should (equal (crdt-test--lighter a) " CRDT[offline:1, needs password]"))
+    (should (= lookups 0))
+    (should-not prompts)
+    (should-not (process-live-p (crdt--session-network-process
+                                 (crdt-test-client-session a))))
+    ;; quitting changes nothing
+    (setq answer nil)
+    (crdt-durable-connect (crdt-test--url))
+    (crdt-test--wait "a prompt" (lambda () prompts))
+    (crdt-test--settle 0.3)
+    (should (= 1 (length prompts)))
+    (should (string-search "needs password" (crdt-test--lighter a)))
+    ;; entering it works
+    (setq answer "hunter2")
+    (should (eq (crdt-test-client-session a) (crdt-durable-connect (crdt-test--url))))
+    (should (equal (crdt-test--converge (list a)) "very secret\n"))
+    (should (= 2 (length prompts)))
+    (should (equal (crdt-test--lighter a) " CRDT"))))
+
+(ert-deftest crdt-test-rejected-password ()
+  "A wrong password is reported as such, and replaced without delay."
+  (crdt-test--with-restarted-client lookups prompts
+    (setq answer nil)
+    (crdt-durable-connect (crdt-test--url) "hunter2\n")
+    (crdt-test--wait "a prompt" (lambda () prompts))
+    (should (string-prefix-p "The server rejected the password" (car prompts)))
+    (should (eq 'rejected (crdt-durable--client-needs-password
+                           (crdt--session-durable (crdt-test-client-session a)))))
+    (let ((crdt-durable-timeout 1000) (start (float-time)))
+      (crdt-durable-connect (crdt-test--url) "hunter2")
+      (crdt-test--wait "login" (lambda () (crdt-test--online-p a)))
+      (should (< (- (float-time) start) 3)))
+    (should (= 1 (length prompts)))
+    (should (= lookups 0))
+    ;; while connected, a wrong one doesn't replace the one that works
+    (crdt-durable-connect (crdt-test--url) "wrong")
+    (crdt-test--disconnect a)
+    (crdt-test--reconnect a)
+    (should (= 1 (length prompts)))))
 
 (ert-deftest crdt-test-silent-connection ()
   "A connection which stops responding is noticed."

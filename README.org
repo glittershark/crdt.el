@@ -36,8 +36,10 @@ of a buffer. These are in =crdt-offline-directory=.
 To use this from a command of your own, =(crdt-durable-connect URL PASSWORD)= opens the
 offline copies if there are any, and connects otherwise.
 
-The password for reconnecting is kept in memory. After a restart it has to be in
-=auth-source=, with user =crdt=.
+The password is kept in memory for reconnecting. If there's none, or the server rejects
+it, the mode line says =needs password=, and nothing more happens until you connect
+again. That looks in =auth-source= (with user =crdt=), then asks for it. This never happens
+in the background, since a password manager may want something from you as well.
 
 ** Org files
 
