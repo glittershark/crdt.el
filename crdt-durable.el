@@ -977,6 +977,7 @@ would merge with the same version, and get in each other's way."
   "Share FILES on PORT from a headless Emacs, and never return.
 Keep the state needed for merging offline edits in DIRECTORY. Clients have to
 know PASSWORD, unless it's nil. NAME is the name displayed to them."
+  (setq crdt--headless t)
   (let ((session (crdt-new-session port nil password name '(crdt-write-access-fcaps))))
     (crdt-durable-enable-server session directory)
     (dolist (file files)

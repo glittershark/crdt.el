@@ -766,6 +766,23 @@ Do them one at a time, so that the IDs are like those from actual editing."
           (crdt-test--reconnect a)
           (should (equal (crdt-test--converge (list a)) "very secret\n")))))))
 
+(ert-deftest crdt-test-no-server-cursor ()
+  "Clients see each other's cursors, but not one for the headless server."
+  (crdt-test--with-server ("some text\n")
+    (let* ((a (crdt-test--new-client "a"))
+           (b (crdt-test--new-client "b"))
+           (users (lambda (client)
+                    (with-current-buffer (crdt-test-client-buffer client)
+                      (hash-table-keys crdt--pseudo-cursor-table)))))
+      (with-current-buffer (crdt-test-client-buffer a)
+        (goto-char 3)
+        (crdt--post-command))
+      (crdt-test--wait "the cursor of the other client" (lambda () (funcall users b)))
+      (crdt-test--settle 0.3)
+      (should (equal (funcall users b)
+                     (list (crdt--session-local-id (crdt-test-client-session a)))))
+      (should-not (memq 0 (funcall users a))))))
+
 (ert-deftest crdt-test-connect-command ()
   "`crdt-durable-connect' uses the given password, also without the server."
   (crdt-test--with-server ("secret\n" "hunter2")

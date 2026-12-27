@@ -82,6 +82,9 @@
   "Ask for confirmation when a CRDT server is to stop the connection from some client."
   :type 'boolean)
 
+(defvar crdt--headless nil
+  "Whether this Emacs is only a server, without anybody using it.")
+
 (defvar crdt--log-network-traffic nil
   "Debug switch to log network traffic to *Messages*.")
 
@@ -1971,7 +1974,9 @@ CRDT--PROCESS should be bound to the network process for the client connection."
                                                   ,point ,(crdt--get-id point)
                                                   ,mark ,(when mark (crdt--get-id mark))))))))
                crdt--pseudo-cursor-table)
-      (crdt--send-string crdt--process (crdt--format-message (crdt--local-cursor nil)))
+      ;; nobody is using the cursor of a headless server
+      (unless crdt--headless
+        (crdt--send-string crdt--process (crdt--format-message (crdt--local-cursor nil))))
 
       ;; synchronize tracked overlay
       (maphash (lambda (k ov)
