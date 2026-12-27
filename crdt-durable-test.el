@@ -1,0 +1,952 @@
+;;; crdt-durable-test.el --- Tests for crdt-durable.el  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Run with:
+;;   emacs -Q --batch -L . -l crdt-durable-test -f ert-run-tests-batch-and-exit
+;;
+;; Most of these run a real server in a separate Emacs, so that it can be
+;; killed. The clients all live in this Emacs, each with its own offline
+;; directory. CRDT_TEST_SEED and CRDT_TEST_ROUNDS configure the random test.
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'crdt)
+
+(defconst crdt-test--directory
+  (file-name-directory (or load-file-name buffer-file-name)))
+
+(defvar crdt-test--port nil)
+(defvar crdt-test--server nil)
+(defvar crdt-test--root nil)
+
+(setq crdt-durable-reconnect-delays '(0.02 0.05)
+      crdt-offline-save-delay 0.3
+      warning-minimum-log-level :error)
+
+(cl-defstruct crdt-test-client directory session buffer)
+
+;;; Helpers
+
+(defun crdt-test--seed (seed)
+  "Initialize the random number generator with SEED."
+  ;; it treats many similar strings the same
+  (random (secure-hash 'sha256 (format "%s" seed) nil nil t)))
+
+(defun crdt-test--has-key-p (key table)
+  (not (eq (gethash key table 'missing) 'missing)))
+
+(defun crdt-test--file (name) (expand-file-name name crdt-test--root))
+(defun crdt-test--shared-file () (crdt-test--file "shared.org"))
+
+(defun crdt-test--server-text ()
+  (with-temp-buffer
+    (let ((coding-system-for-read 'utf-8-unix))
+      (insert-file-contents (crdt-test--shared-file)))
+    (buffer-string)))
+
+(defun crdt-test--write (text)
+  (let ((coding-system-for-write 'utf-8-unix))
+    (write-region text nil (crdt-test--shared-file) nil 'silent)))
+
+(defun crdt-test--describe ()
+  "Return what's needed to find out why something got stuck."
+  (list :server (with-current-buffer (get-buffer-create " *crdt-test-server*")
+                  (buffer-string))
+        :file (ignore-errors (crdt-test--server-text))
+        :clients
+        (cl-loop
+         for session in crdt--session-list
+         append (cl-loop
+                 for buffer in (crdt-durable--buffers session)
+                 collect
+                 (with-current-buffer buffer
+                   (list (buffer-substring-no-properties (point-min) (point-max))
+                         :missing (cl-set-difference
+                                   (append (or (ignore-errors (crdt-test--server-text)) "") nil)
+                                   (append (buffer-string) nil))
+                         :extra (cl-set-difference
+                                 (append (buffer-string) nil)
+                                 (append (or (ignore-errors (crdt-test--server-text)) "") nil))
+                         :blocks (length (crdt-durable--blocks))
+                         :attached (crdt-durable--state-attached crdt--durable)
+                         :pending (crdt-durable--state-pending crdt--durable)
+                         :acked (crdt-durable--state-acked crdt--durable)
+                         :failures (crdt-durable--state-failures crdt--durable)
+                         :process (crdt--session-network-process session)))))))
+
+(defun crdt-test--wait (what predicate &optional timeout)
+  "Wait until PREDICATE returns non-nil, or fail after TIMEOUT."
+  (let ((deadline (+ (float-time) (or timeout 10))) result)
+    (while (not (setq result (funcall predicate)))
+      (when (> (float-time) deadline)
+        (ert-fail (list "Timed out waiting for" what (crdt-test--describe))))
+      (accept-process-output nil 0.01))
+    result))
+
+(defun crdt-test--settle (seconds)
+  (let ((end (+ (float-time) seconds)))
+    (while (< (float-time) end) (accept-process-output nil 0.005))))
+
+(defun crdt-test--free-port ()
+  (let* ((process (make-network-process :name "port" :server t :host "127.0.0.1" :service t))
+         (port (process-contact process :service)))
+    (delete-process process)
+    port))
+
+(defun crdt-test--start-server (&optional password)
+  (setq crdt-test--server
+        (make-process
+         :name "crdt-test-server"
+         :buffer (get-buffer-create " *crdt-test-server*")
+         :noquery t
+         :command
+         ;; Like systemd does by default, ignore SIGPIPE. Otherwise, writing to
+         ;; a client which just went away kills Emacs in batch mode.
+         (list "sh" "-c" "trap '' PIPE; exec \"$@\"" "sh"
+               (expand-file-name invocation-name invocation-directory)
+               "-Q" "--batch" "-L" crdt-test--directory
+               "--eval" (prin1-to-string
+                         `(progn
+                            (require 'crdt)
+                            (setq crdt-durable-ack-delay 0.05
+                                  crdt-durable-save-delay 0.1
+                                  crdt-durable-ping-interval 0.2)
+                            (crdt-durable-serve
+                             (list ,(crdt-test--shared-file))
+                             :port ,crdt-test--port
+                             :password ,password
+                             :directory ,(crdt-test--file "server")))))))
+  (crdt-test--wait
+   "the server to start"
+   (lambda ()
+     (unless (process-live-p crdt-test--server)
+       (error "Server died: %s" (with-current-buffer " *crdt-test-server*" (buffer-string))))
+     (ignore-errors
+       (delete-process (make-network-process :name "probe" :host "127.0.0.1"
+                                             :service crdt-test--port))
+       t))))
+
+(defun crdt-test--kill-server ()
+  "Kill the server without giving it a chance to clean up."
+  (when (process-live-p crdt-test--server)
+    (signal-process crdt-test--server 'KILL)
+    (crdt-test--wait "the server to die"
+                     (lambda () (not (process-live-p crdt-test--server))))))
+
+(defun crdt-test--url () (format "ein://127.0.0.1:%d" crdt-test--port))
+
+(defun crdt-test--new-client (name)
+  (let ((client (make-crdt-test-client :directory (crdt-test--file name))))
+    (crdt-test--connect client)
+    client))
+
+(defun crdt-test--connect (client)
+  "Connect CLIENT for the first time."
+  (let* ((crdt-offline-directory (crdt-test-client-directory client))
+         (session (crdt-connect (crdt-test--url) "test")))
+    (setf (crdt-test-client-session client) session)
+    (crdt-test--wait "login" (lambda ()
+                               (crdt-test--has-key-p
+                                "shared.org" (crdt--session-buffer-table session))))
+    (let ((crdt--session session))
+      (crdt--with-buffer-name-pull ("shared.org")
+        (setf (crdt-test-client-buffer client) (current-buffer))))
+    (crdt-test--wait "the buffer" (lambda () (crdt-test-client-buffer client)))
+    (crdt-test--wait "attachment" (lambda () (crdt-test--online-p client)))))
+
+(defun crdt-test--state (client)
+  (buffer-local-value 'crdt--durable (crdt-test-client-buffer client)))
+
+(defun crdt-test--online-p (client)
+  (crdt-durable--state-attached (crdt-test--state client)))
+
+(defun crdt-test--text (client)
+  (with-current-buffer (crdt-test-client-buffer client)
+    (buffer-substring-no-properties (point-min) (point-max))))
+
+(defvar crdt-test--blocking-calls nil)
+(defvar crdt-test--blocked nil "Sessions which shouldn't reconnect.")
+
+(define-advice process-contact (:before (process &rest _) test)
+  "Catch calls which block until PROCESS is connected."
+  (when (eq (process-status process) 'connect)
+    (setq crdt-test--blocking-calls
+          (cons (with-temp-buffer
+                  (let ((standard-output (current-buffer))) (backtrace))
+                  (buffer-string))
+                crdt-test--blocking-calls))))
+
+(define-advice crdt-durable-reconnect (:around (function session) test)
+  (if (memq session crdt-test--blocked)
+      (crdt-durable--schedule-reconnect session)
+    (funcall function session)))
+
+(defun crdt-test--disconnect (client)
+  "Cut the connection of CLIENT, and don't let it reconnect."
+  (let ((session (crdt-test-client-session client)))
+    (cl-pushnew session crdt-test--blocked)
+    (when (crdt--session-network-process session)
+      (delete-process (crdt--session-network-process session)))
+    (crdt-test--wait "going offline" (lambda () (not (crdt-test--online-p client))))))
+
+(defun crdt-test--allow (client)
+  (setq crdt-test--blocked (delq (crdt-test-client-session client) crdt-test--blocked)))
+
+(defun crdt-test--reconnect (client)
+  (crdt-test--allow client)
+  (crdt-test--wait "reconnecting" (lambda () (crdt-test--online-p client))))
+
+(defun crdt-test--crash (client)
+  "Make CLIENT lose everything it hasn't written to disk."
+  (let ((session (crdt-test-client-session client)))
+    (crdt-test--allow client)
+    (cl-letf (((symbol-function 'crdt-durable--save) #'ignore))
+      (let ((timer (crdt-durable--state-timer (crdt-test--state client))))
+        (when timer (cancel-timer timer)))
+      (crdt--stop-session session)
+      (with-current-buffer (crdt-test-client-buffer client)
+        (set-buffer-modified-p nil)
+        (kill-buffer)))))
+
+(defun crdt-test--restart (client &optional blocked)
+  "Open the offline copy of CLIENT after a crash.
+Don't let it connect if BLOCKED."
+  (let ((crdt-offline-directory (crdt-test-client-directory client)))
+    (cl-letf (((symbol-function 'crdt-durable-reconnect) #'crdt-durable--schedule-reconnect))
+      (setf (crdt-test-client-buffer client)
+            (crdt-offline-open (crdt-test--url) "shared.org")))
+    (setf (crdt-test-client-session client)
+          (buffer-local-value 'crdt--session (crdt-test-client-buffer client)))
+    (when blocked (push (crdt-test-client-session client) crdt-test--blocked))))
+
+(defun crdt-test--insert (client position text)
+  (with-current-buffer (crdt-test-client-buffer client)
+    (goto-char position)
+    (insert text)))
+
+(defun crdt-test--replace (client from to)
+  (with-current-buffer (crdt-test-client-buffer client)
+    (goto-char (point-min))
+    (search-forward from)
+    (replace-match to t t)))
+
+(defun crdt-test--verify-ids ()
+  "Check that IDs in the current buffer are in ascending order."
+  (let ((previous ""))
+    (pcase-dolist (`(,_ ,length ,id) (crdt-durable--blocks))
+      (should (string< previous id))
+      (setq previous (crdt--id-replace-offset
+                      id (+ length -1 (crdt--id-offset id)))))))
+
+(defun crdt-test--converge (clients)
+  "Wait until all edits are saved, and return the resulting text."
+  (crdt-test--wait
+   "convergence"
+   (lambda ()
+     (and (cl-every (lambda (client)
+                      (and (crdt-test--online-p client)
+                           (null (crdt-durable--state-pending (crdt-test--state client)))))
+                    clients)
+          (let ((text (crdt-test--server-text)))
+            (cl-every (lambda (client) (equal text (crdt-test--text client))) clients)))))
+  (dolist (client clients)
+    (with-current-buffer (crdt-test-client-buffer client)
+      (should-not (text-property-any (point-min) (point-max) 'crdt-id nil))
+      (crdt-test--verify-ids)))
+  (crdt-test--server-text))
+
+(cl-defmacro crdt-test--with-server ((text &optional password) &rest body)
+  (declare (indent 1))
+  `(let* ((crdt-test--root (make-temp-file "crdt-test-" t))
+          (crdt-test--port (crdt-test--free-port))
+          (crdt-test--blocked nil)
+          (crdt-test--blocking-calls nil)
+          (inhibit-message t))
+     (unwind-protect
+         (progn
+           (crdt-test--write ,text)
+           (crdt-test--start-server ,password)
+           ,@body
+           (should-not crdt-test--blocking-calls))
+       (crdt-test--kill-server)
+       (dolist (session (copy-sequence crdt--session-list))
+         (let ((buffers (crdt-durable--buffers session)))
+           (crdt--stop-session session)
+           (mapc (lambda (buffer)
+                   (with-current-buffer buffer (set-buffer-modified-p nil) (kill-buffer)))
+                 buffers)))
+       (clrhash crdt-durable--device-directories)
+       (delete-directory crdt-test--root t))))
+
+;;; Pure parts
+
+(ert-deftest crdt-test-diff ()
+  (dotimes (_ 500)
+    (let* ((make (lambda () (apply #'string (cl-loop repeat (random 30)
+                                                     collect (aref "ab c\n" (random 5))))))
+           (old (funcall make)) (new (funcall make)) (result old))
+      (pcase-dolist (`(,beg ,end ,new-beg ,new-end)
+                     (reverse (crdt-durable--diff-strings
+                               old new '(".*\n\\|.+" "[[:alnum:]]+\\|[ \t]+\\|\\(?:.\\|\n\\)"))))
+        (setq result (concat (substring result 0 beg) (substring new new-beg new-end)
+                             (substring result end))))
+      (should (equal result new)))))
+
+(ert-deftest crdt-test-ids-are-never-reused ()
+  (let ((low (unibyte-string 0 1 0 1 0 0)) (high (unibyte-string 0 3 0 1 0 0))
+        (seen (make-hash-table :test 'equal)))
+    ;; there's exactly one number between 1 and 3
+    (dotimes (_ 1000)
+      (let ((id (crdt--generate-id low 0 high 0 1)))
+        (should (and (string< low id) (string< id high)))
+        (should-not (gethash id seen))
+        (puthash id t seen)))))
+
+(ert-deftest crdt-test-torn-journal ()
+  (let* ((directory (make-temp-file "crdt-test-" t))
+         (store (crdt-durable--make-store :file (expand-file-name "x.state" directory))))
+    (unwind-protect
+        (progn
+          (crdt-durable--store-write store '(:epoch "e"))
+          (crdt-durable--store-append store '(1 "ä\n"))
+          (write-region "(2 \"unfin" nil (crdt-durable--journal-file store) t 'silent)
+          (should (equal (cdr (crdt-durable--store-read store)) '((1 "ä\n")))))
+      (delete-directory directory t))))
+
+(defvar crdt-test--next-char nil)
+
+(defun crdt-test--fresh-string ()
+  (apply #'string (cl-loop repeat (1+ (random 6))
+                           collect (prog1 crdt-test--next-char
+                                     (cl-incf crdt-test--next-char)))))
+
+;;; The algorithm by itself
+;; Several buffers exchange messages through a server buffer, with random
+;; delays. No network, so it's fast enough to try a lot of combinations.
+
+(defun crdt-test--edit (beg end string)
+  "Replace BEG to END with STRING, and return the resulting messages."
+  (let ((changed (buffer-substring beg end)) messages)
+    (when (< beg end)
+      (setq crdt--changed-string changed crdt--changed-start beg)
+      (delete-region beg end)
+      (push (crdt--local-delete beg beg (- end beg)) messages))
+    (when string
+      (goto-char beg)
+      (insert string)
+      (setq messages (append (nreverse messages) (crdt--local-insert beg (point)))))
+    messages))
+
+(defun crdt-test--algorithm-run (seed)
+  "Return non-nil if all buffers end up the same for SEED."
+  (crdt-test--seed seed)
+  (let* ((crdt-test--next-char ?A)
+         (buffers (cl-loop for i below 4
+                           collect (with-current-buffer (generate-new-buffer " *crdt-test*")
+                                     (setq crdt--session (crdt--make-session :local-id i)
+                                           crdt--buffer-network-name "x"
+                                           crdt--site-id i
+                                           buffer-undo-list t)
+                                     (current-buffer))))
+         (server (car buffers))
+         ;; messages in transit from and to each client
+         (up (make-vector 4 nil)) (down (make-vector 4 nil)))
+    (cl-labels
+        ((deliver-up (i)
+           (when-let* ((message (pop (aref up i))))
+             (with-current-buffer server (crdt-durable--apply (read (prin1-to-string message))))
+             (cl-loop for j from 1 to 3 unless (= i j)
+                      do (setf (aref down j) (append (aref down j) (list message))))
+             t))
+         (deliver-down (i)
+           (when-let* ((message (pop (aref down i))))
+             (with-current-buffer (nth i buffers)
+               (crdt-durable--apply (read (prin1-to-string message))))
+             t)))
+      (unwind-protect
+          (progn
+            (dotimes (_ 60)
+              (let ((i (1+ (random 3))))
+                (pcase (random 4)
+                  (0 (deliver-up i))
+                  (1 (deliver-down i))
+                  (_ (with-current-buffer (nth i buffers)
+                       (let* ((beg (1+ (random (point-max))))
+                              (end (if (= 0 (random 2)) beg
+                                     (min (point-max) (+ beg (random 6))))))
+                         (setf (aref up i)
+                               (append (aref up i)
+                                       (crdt-test--edit
+                                        beg end
+                                        (and (or (= beg end) (= 0 (random 3)))
+                                             (crdt-test--fresh-string)))))))))))
+            (cl-loop for i from 1 to 3 do (while (deliver-up i)))
+            (cl-loop for i from 1 to 3 do (while (deliver-down i)))
+            (let ((texts (mapcar (lambda (buffer) (with-current-buffer buffer (buffer-string)))
+                                 buffers)))
+              (cl-every (lambda (text) (equal text (car texts))) texts)))
+        (mapc #'kill-buffer buffers)))))
+
+(ert-deftest crdt-test-algorithm ()
+  (let ((failed (cl-loop for seed below 1000
+                         unless (crdt-test--algorithm-run seed) collect seed)))
+    (should-not failed)))
+
+;;; Merging Org files
+
+(defun crdt-test--with-ids (base &rest versions)
+  "Return BASE and VERSIONS with CRDT IDs, as if they were edited."
+  (let (dump)
+    (with-temp-buffer
+      (setq crdt--session (crdt--make-session :local-id 0)
+            crdt--buffer-network-name "x.org"
+            crdt--site-id 0
+            buffer-undo-list t)
+      (insert base)
+      (crdt--local-insert (point-min) (point-max))
+      (setq dump (crdt-durable--dump))
+      (cons (crdt-durable--with-dump dump #'ignore)
+            (mapcar (lambda (version)
+                      (let ((edits (crdt-durable--import-messages dump version)))
+                        (crdt-durable--with-dump
+                         dump (lambda ()
+                                (pcase-dolist (`(,message ,_) edits)
+                                  (crdt-durable--apply message))))))
+                    versions)))))
+
+(defun crdt-test--merge (base mine theirs)
+  (apply #'crdt-org-merge (crdt-test--with-ids base mine theirs)))
+
+(defmacro crdt-test--should-merge (base mine theirs result)
+  "Check that MINE and THEIRS result in RESULT, in either direction."
+  `(progn
+     (should (equal (crdt-test--merge ,base ,mine ,theirs) (cons ,result 0)))
+     (should (equal (crdt-test--merge ,base ,theirs ,mine) (cons ,result 0)))))
+
+(ert-deftest crdt-test-org-different-fields ()
+  (crdt-test--should-merge "* TODO milk\n" "* DONE milk\n" "* TODO oat milk\n"
+                           "* DONE oat milk\n")
+  (crdt-test--should-merge
+   "* TODO [#B] a :x:\nSCHEDULED: <2026-01-01 Thu>\n:PROPERTIES:\n:A: 1\n:B: 2\n:END:\ntext\n"
+   "* TODO [#A] a :x:\nSCHEDULED: <2026-01-01 Thu>\n:PROPERTIES:\n:A: 1\n:B: 3\n:END:\ntext\n"
+   "* TODO [#B] b :x:\nSCHEDULED: <2026-01-05 Mon>\n:PROPERTIES:\n:A: 4\n:B: 2\n:END:\ntext\nmore\n"
+   "* TODO [#A] b :x:\nSCHEDULED: <2026-01-05 Mon>\n:PROPERTIES:\n:A: 4\n:B: 3\n:END:\ntext\nmore\n"))
+
+(ert-deftest crdt-test-org-planning ()
+  (should (equal (crdt-test--merge "* a\nSCHEDULED: <2026-01-01 Thu>\n"
+                                   "* a\nSCHEDULED: <2026-01-05 Mon>\n"
+                                   "* a\nDEADLINE: <2026-02-02 Mon> SCHEDULED: <2026-01-01 Thu>\n")
+                 '("* a\nDEADLINE: <2026-02-02 Mon> SCHEDULED: <2026-01-05 Mon>\n" . 0)))
+  ;; one removes it, the other changes it
+  (crdt-test--should-merge "* a\nSCHEDULED: <2026-01-01 Thu>\n" "* a\nx\n"
+                           "* a\nSCHEDULED: <2026-01-05 Mon>\n"
+                           "* a\nSCHEDULED: <2026-01-05 Mon>\nx\n"))
+
+(ert-deftest crdt-test-org-similar-headings ()
+  ;; one heading is deleted, and the next one changed on both sides
+  (crdt-test--should-merge "* TODO x\n* TODO y\n" "* TODO y\nmine\n* TODO x\n"
+                           "* TODO y z\n" "* TODO y z\nmine\n")
+  ;; moved and renamed
+  (crdt-test--should-merge "* TODO water\n* b\n* c\n" "* b\n* c\n* TODO water plants\n"
+                           "* DONE water\n* b\n* c\n" "* b\n* c\n* DONE water plants\n"))
+
+(ert-deftest crdt-test-org-same-change ()
+  (crdt-test--should-merge "* TODO a\n" "* DONE a\n" "* DONE a\n" "* DONE a\n")
+  ;; both also changed something else
+  (crdt-test--should-merge "* TODO a\ntext\n" "* DONE a\ntext\nmine\n" "* DONE b\ntext\n"
+                           "* DONE b\ntext\nmine\n")
+  (crdt-test--should-merge
+   "* TODO water plants\nSCHEDULED: <2026-01-01 Thu +1w>\n:PROPERTIES:\n:LAST_REPEAT: [2025-12-25 Thu 10:00]\n:END:\n"
+   "* TODO water plants\nSCHEDULED: <2026-01-08 Thu +1w>\n:PROPERTIES:\n:LAST_REPEAT: [2026-01-01 Thu 10:00]\n:END:\n"
+   "* TODO water plants\nSCHEDULED: <2026-01-08 Thu +1w>\n:PROPERTIES:\n:LAST_REPEAT: [2026-01-01 Thu 11:30]\n:END:\n"
+   "* TODO water plants\nSCHEDULED: <2026-01-08 Thu +1w>\n:PROPERTIES:\n:LAST_REPEAT: [2026-01-01 Thu 11:30]\n:END:\n"))
+
+(ert-deftest crdt-test-org-done-wins ()
+  (crdt-test--should-merge
+   "#+TODO: TODO WAITING | DONE\n* TODO a\n"
+   "#+TODO: TODO WAITING | DONE\n* WAITING a\n"
+   "#+TODO: TODO WAITING | DONE\n* DONE a\nCLOSED: [2026-01-01 Thu 10:00]\n"
+   "#+TODO: TODO WAITING | DONE\n* DONE a\nCLOSED: [2026-01-01 Thu 10:00]\n")
+  (crdt-test--should-merge
+   "* TODO a\n"
+   "* DONE a\nCLOSED: [2026-01-01 Thu 10:00]\n"
+   "* DONE a\nCLOSED: [2026-01-01 Thu 09:00]\n"
+   "* DONE a\nCLOSED: [2026-01-01 Thu 09:00]\n"))
+
+(ert-deftest crdt-test-org-tags ()
+  (should (equal (crdt-test--merge "* a   :x:y:\n" "* a   :y:z:\n" "* a   :x:y:w:\n")
+                 '("* a   :y:w:z:\n" . 0))))
+
+(ert-deftest crdt-test-org-edited-and-deleted ()
+  (crdt-test--should-merge "* a\n* TODO b\ntext\n* c\n" "* a\n* c\n" "* a\n* DONE b\ntext\n* c\n"
+                           "* a\n* DONE b\ntext\n* c\n")
+  ;; unchanged ones stay deleted
+  (crdt-test--should-merge "* a\n* b\ntext\n* c\n" "* a\n* c\n" "* a\n* b\ntext\n* c\nmore\n"
+                           "* a\n* c\nmore\n")
+  ;; new children bring back their parents, but not their siblings
+  (crdt-test--should-merge "* a\n* b\n** x\n* c\n" "* a\n* c\n" "* a\n* b\n** x\n** y\n* c\n"
+                           "* a\n* b\n** y\n* c\n"))
+
+(ert-deftest crdt-test-org-structure ()
+  ;; new headings end up below the right parent
+  (crdt-test--should-merge "* a\n* z\n" "* a\n* b\n* z\n" "* a\n** child\n* z\n"
+                           "* a\n** child\n* b\n* z\n")
+  ;; one moves a subtree, the other changes it, and adds something
+  (crdt-test--should-merge "* a\n** x\n* b\n* c\n" "* b\n* c\n* a\n** x\n"
+                           "* a\n** x\n** y\n* DONE b\n* c\n"
+                           "* DONE b\n* c\n* a\n** x\n** y\n")
+  ;; changing the level
+  (crdt-test--should-merge "* a\n* b\n" "* a\n** b\n" "* a\n* DONE b\n" "* a\n** DONE b\n"))
+
+(ert-deftest crdt-test-org-body ()
+  (crdt-test--should-merge "* a\n- [ ] x\n- [ ] y\n" "* a\n- [X] x\n- [ ] y\n"
+                           "* a\n- [X] x\n- [X] y\n" "* a\n- [X] x\n- [X] y\n")
+  ;; different words of one long line
+  (crdt-test--should-merge "* a\none two three four\n" "* a\n1 two three four\n"
+                           "* a\none two three 4\n" "* a\n1 two three 4\n")
+  (crdt-test--should-merge "* a [0/2]\n- [ ] x\n- [ ] y\n" "* a [1/2]\n- [X] x\n- [ ] y\n"
+                           "* a [1/2]\n- [ ] x\n- [X] y\n" "* a [1/2]\n- [X] x\n- [X] y\n")
+  (should (equal (crdt-test--merge "* a\nx\n" "* a\nx\nmine\n" "* a\nx\ntheirs\n")
+                 '("* a\nx\ntheirs\nmine\n" . 0))))
+
+(ert-deftest crdt-test-org-conflicts ()
+  (should (equal (crdt-test--merge
+                  "* TODO a\nSCHEDULED: <2026-01-01 Thu>\nold text\n* b\n"
+                  "* TODO mine\nSCHEDULED: <2026-01-02 Fri>\nmy text\n* b\n"
+                  "* TODO theirs\nSCHEDULED: <2026-01-03 Sat>\ntheir text\n* b\n")
+                 (cons (concat "* TODO theirs\nSCHEDULED: <2026-01-03 Sat>\ntheir text\n* b\n"
+                               "* TODO CONFLICT in theirs\n"
+                               "- Title\n  - kept: theirs\n  - other version: mine\n"
+                               "- SCHEDULED\n  - kept: [2026-01-03 Sat]\n"
+                               "  - other version: [2026-01-02 Fri]\n"
+                               "Kept text:\n#+begin_example\ntheir text\n#+end_example\n"
+                               "Other version:\n#+begin_example\nmy text\n#+end_example\n")
+                       1))))
+
+;; Random edits to random files. Every word is unique, which makes it possible to
+;; tell what happened to it.
+
+(defvar crdt-test--word 0)
+(defvar crdt-test--moved nil
+  "Whether something was moved.
+If it was also renamed, it can't be recognized, and changes made by others end up
+in a second copy.")
+
+(defun crdt-test--new-word () (format "w%d" (cl-incf crdt-test--word)))
+
+(defun crdt-test--random-org-edit ()
+  "Do something people do to Org files, to a random heading of this buffer."
+  (let* ((beg (progn (goto-char (1+ (random (point-max))))
+                     (if (re-search-backward "^\\*" nil t) (point)
+                       (goto-char (point-min))
+                       (re-search-forward "^\\*" nil t)
+                       (line-beginning-position))))
+         (end (progn (goto-char beg) (forward-line)
+                     (if (re-search-forward "^\\*" nil t) (match-beginning 0) (point-max)))))
+    (goto-char beg)
+    (if (not (looking-at "\\*+ "))
+        (progn (goto-char (point-max)) (insert "* " (crdt-test--new-word) "\n"))
+      (pcase (random 11)
+        (0 (when (re-search-forward "TODO\\|DONE\\|NEXT" (line-end-position) t)
+             (replace-match (nth (random 3) '("TODO" "DONE" "NEXT")) t)))
+        (1 (when (re-search-forward "w[0-9]+" (line-end-position) t)
+             (replace-match (crdt-test--new-word) t)))
+        (2 (end-of-line) (insert " " (crdt-test--new-word)))
+        ((or 3 4) (goto-char end) (insert (crdt-test--new-word) " " (crdt-test--new-word) "\n"))
+        (5 (forward-line)
+           (if (looking-at "SCHEDULED:.*\n") (replace-match "")
+             (insert (format "SCHEDULED: <2026-01-%02d>\n" (1+ (random 28))))))
+        ((or 6 7) (goto-char end)
+         (insert (make-string (1+ (random 3)) ?*) " TODO " (crdt-test--new-word) "\n"))
+        (8 (delete-region beg end))
+        (9 (setq crdt-test--moved t)
+           (let ((text (buffer-substring-no-properties beg end)))
+             (delete-region beg end)
+             (goto-char (1+ (random (point-max))))
+             (if (re-search-forward "^\\*" nil t) (beginning-of-line) (goto-char (point-max)))
+             (insert text)))
+        (10 (forward-line)
+            (when (re-search-forward "w[0-9]+" end t)
+              (replace-match (crdt-test--new-word) t)))))))
+
+(defun crdt-test--random-org-file ()
+  (with-temp-buffer
+    (insert "#+TODO: TODO NEXT | DONE\n")
+    (dotimes (_ (1+ (random 8)))
+      (insert (make-string (1+ (random 2)) ?*) " TODO " (crdt-test--new-word) "\n"))
+    (dotimes (_ (random 8)) (crdt-test--random-org-edit))
+    (buffer-string)))
+
+(defun crdt-test--words (text)
+  (let ((start 0) words)
+    (while (string-match "w[0-9]+" text start)
+      (push (match-string 0 text) words)
+      (setq start (match-end 0)))
+    words))
+
+(defun crdt-test--check-words (base result versions)
+  "Check that no word from VERSIONS of BASE is missing in RESULT, or duplicated."
+  (let* ((in-result (crdt-test--words result))
+         ;; the notes about conflicts repeat what's already there
+         (without-conflicts (crdt-test--words
+                             (replace-regexp-in-string "^\\* TODO CONFLICT in \\(?:.\\|\n\\)*" "" result)))
+         (in-base (crdt-test--words base))
+         (all (mapcar #'crdt-test--words versions)))
+    (dolist (words all)
+      (dolist (word words)
+        ;; it's new, or nobody removed it
+        (when (or (not (member word in-base))
+                  (cl-every (lambda (words) (member word words)) all))
+          (should (member word in-result)))))
+    (unless crdt-test--moved
+      (should-not (cl-remove-if
+                   (lambda (word)
+                     (<= (cl-count word without-conflicts :test #'equal)
+                         ;; moving things around may have done this earlier
+                         (max 1 (cl-count word in-base :test #'equal))))
+                   without-conflicts)))))
+
+(defun crdt-test--edited-version (base)
+  "Return BASE, a string with CRDT IDs, after some random edits.
+Do them one at a time, so that the IDs are like those from actual editing."
+  (let ((dump (with-temp-buffer (insert base) (crdt-durable--dump))))
+    (dotimes (_ (1+ (random 6)))
+      (let* ((text (with-temp-buffer
+                     (crdt-durable--load dump)
+                     (crdt-test--random-org-edit)
+                     (buffer-substring-no-properties (point-min) (point-max)))))
+        (with-temp-buffer
+          (setq crdt--session (crdt--make-session :local-id 0)
+                crdt--buffer-network-name "x.org"
+                crdt--site-id 0
+                buffer-undo-list t)
+          (let ((edits (crdt-durable--import-messages dump text)))
+            (crdt-durable--load dump)
+            (pcase-dolist (`(,message ,_) edits) (crdt-durable--apply message))
+            (setq dump (crdt-durable--dump))))))
+    (crdt-durable--with-dump dump #'ignore)))
+
+(ert-deftest crdt-test-org-random ()
+  (cl-loop
+   with first = (* 10000 (string-to-number (or (getenv "CRDT_TEST_SEED") "1")))
+   for seed from first repeat 500
+   do
+   (crdt-test--seed seed)
+   (let* ((crdt-test--word 0)
+          (base (car (crdt-test--with-ids (crdt-test--random-org-file))))
+          (crdt-test--moved nil)
+          (mine (crdt-test--edited-version base))
+          (theirs (crdt-test--edited-version base))
+          (result (car (crdt-org-merge base mine theirs)))
+          ;; this is like comparing files, where it's less clear what happened
+          (plain (car (apply #'crdt-org-merge
+                             (mapcar #'substring-no-properties (list base mine theirs)))))
+          (diffed (car (apply #'crdt-org-merge
+                              (apply #'crdt-test--with-ids
+                                     (mapcar #'substring-no-properties
+                                             (list base mine theirs)))))))
+     (ert-info ((format "seed %d\nBASE\n%s\nMINE\n%s\nTHEIRS\n%s\nRESULT\n%s\nPLAIN\n%s\nDIFFED\n%s"
+                        seed base mine theirs result plain diffed))
+       (should (string= (car (crdt-org-merge base mine base)) mine))
+       (should (string= (car (crdt-org-merge base base theirs)) theirs))
+       (should (string= (car (crdt-org-merge base mine mine)) mine))
+       (crdt-test--check-words base result (list mine theirs))
+       (let ((crdt-test--moved t))
+         (crdt-test--check-words base plain (list mine theirs))
+         (crdt-test--check-words base diffed (list mine theirs)))))))
+
+;;; Scenarios
+
+(ert-deftest crdt-test-live ()
+  (crdt-test--with-server ("hello\n")
+    (let ((a (crdt-test--new-client "a")) (b (crdt-test--new-client "b")))
+      (crdt-test--insert a 1 "A")
+      (crdt-test--insert b 6 "B")
+      (should (equal (crdt-test--converge (list a b)) "AhelloB\n")))))
+
+(ert-deftest crdt-test-offline-merge ()
+  (crdt-test--with-server ("* TODO milk\n* TODO eggs\n")
+    (let ((a (crdt-test--new-client "a")) (b (crdt-test--new-client "b")))
+      (crdt-test--disconnect a)
+      (crdt-test--disconnect b)
+      (crdt-test--replace a "milk" "oat milk")
+      (crdt-test--replace b "TODO eggs" "DONE eggs")
+      (crdt-test--insert b (point-max) "")
+      (with-current-buffer (crdt-test-client-buffer b)
+        (goto-char (point-max)) (insert "* TODO bread\n"))
+      (crdt-test--reconnect a)
+      (crdt-test--reconnect b)
+      (should (equal (crdt-test--converge (list a b))
+                     "* TODO oat milk\n* DONE eggs\n* TODO bread\n")))))
+
+(ert-deftest crdt-test-reconnect-preserves-point-and-mode ()
+  (crdt-test--with-server ("one\ntwo\nthree\n")
+    (let ((a (crdt-test--new-client "a")) (b (crdt-test--new-client "b")))
+      (with-current-buffer (crdt-test-client-buffer a)
+        (should (derived-mode-p 'org-mode))
+        (goto-char (point-min))
+        (search-forward "two")
+        (put-text-property 1 3 'my-property t))
+      (crdt-test--disconnect a)
+      (crdt-test--insert b 1 "zero\n")
+      (crdt-test--converge (list b))
+      (crdt-test--reconnect a)
+      (crdt-test--converge (list a b))
+      (with-current-buffer (crdt-test-client-buffer a)
+        (should (looking-back "two" (line-beginning-position)))
+        (should (get-text-property 6 'my-property))))))
+
+(ert-deftest crdt-test-client-and-server-crash ()
+  (crdt-test--with-server ("base\n")
+    (let ((a (crdt-test--new-client "a")) (b (crdt-test--new-client "b")))
+      (crdt-test--disconnect a)
+      (crdt-test--insert a 1 "offline ")
+      (crdt-test--crash a)
+      (crdt-test--insert b (with-current-buffer (crdt-test-client-buffer b) (point-max)) "tail\n")
+      (crdt-test--kill-server)
+      (crdt-test--restart a)
+      (should (equal (crdt-test--text a) "offline base\n"))
+      (crdt-test--insert a 1 "still ")
+      (crdt-test--start-server)
+      (should (equal (crdt-test--converge (list a b)) "still offline base\ntail\n")))))
+
+(ert-deftest crdt-test-external-edits ()
+  "Edits to the file itself are merged, whether or not the server is running."
+  (crdt-test--with-server ("one two\nthree\n")
+    (let ((a (crdt-test--new-client "a")))
+      (crdt-test--disconnect a)
+      (crdt-test--replace a "three" "three four")
+      (crdt-test--kill-server)
+      (crdt-test--write "one 2\nthree\n")
+      (crdt-test--start-server)
+      (crdt-test--reconnect a)
+      (should (equal (crdt-test--converge (list a)) "one 2\nthree four\n"))
+      (crdt-test--write "zero\none 2\nthree four\n")
+      (crdt-test--wait "the edit to arrive"
+                       (lambda () (string-prefix-p "zero\n" (crdt-test--text a))))
+      (should (equal (crdt-test--converge (list a)) "zero\none 2\nthree four\n")))))
+
+(ert-deftest crdt-test-lost-server-state ()
+  "If the server forgets its IDs, offline edits end up in a separate file."
+  (crdt-test--with-server ("text\n")
+    (let ((a (crdt-test--new-client "a")))
+      (crdt-test--disconnect a)
+      (crdt-test--insert a 1 "precious ")
+      (crdt-test--kill-server)
+      (delete-directory (crdt-test--file "server") t)
+      (crdt-test--start-server)
+      (crdt-test--reconnect a)
+      (should (equal (crdt-test--converge (list a)) "text\n"))
+      (let ((files (directory-files (crdt-test--file "a/rescued") t "shared")))
+        (should (= 1 (length files)))
+        (with-temp-buffer
+          (insert-file-contents (car files))
+          (should (equal (buffer-string) "precious text\n"))))
+      (crdt-test--insert a 1 "new ")
+      (should (equal (crdt-test--converge (list a)) "new text\n")))))
+
+(ert-deftest crdt-test-nonce-without-shell ()
+  "The server may run as a user whose shell is nologin."
+  (let ((shell-file-name "/nonexistent"))
+    (should (= 16 (length (crdt--generate-nonce))))
+    (should-not (equal (crdt--generate-nonce) (crdt--generate-nonce)))))
+
+(ert-deftest crdt-test-password ()
+  (crdt-test--with-server ("secret\n" "hunter2")
+    (cl-letf (((symbol-function 'read-passwd) (lambda (&rest _) (copy-sequence "hunter2")))
+              ((symbol-function 'auth-source-pick-first-password) #'ignore))
+      (let ((a (crdt-test--new-client "a")))
+        (crdt-test--disconnect a)
+        (crdt-test--insert a 1 "very ")
+        (cl-letf (((symbol-function 'read-passwd)
+                   (lambda (&rest _) (ert-fail "asked for the password again"))))
+          (crdt-test--reconnect a)
+          (should (equal (crdt-test--converge (list a)) "very secret\n")))))))
+
+(ert-deftest crdt-test-silent-connection ()
+  "A connection which stops responding is noticed."
+  (crdt-test--with-server ("x\n")
+    (let* ((crdt-durable-ping-interval 0.1)
+           (crdt-durable-timeout 1)
+           (a (crdt-test--new-client "a"))
+           (old (crdt--session-network-process (crdt-test-client-session a))))
+      (signal-process crdt-test--server 'STOP)
+      (crdt-test--wait "a timeout" (lambda () (not (crdt-test--online-p a))))
+      (crdt-test--insert a 1 "y")
+      (signal-process crdt-test--server 'CONT)
+      (should (equal (crdt-test--converge (list a)) "yx\n"))
+      (should-not (eq old (crdt--session-network-process (crdt-test-client-session a)))))))
+
+(ert-deftest crdt-test-plain-session ()
+  "Sessions which aren't durable still work like upstream's."
+  (let* ((port (crdt-test--free-port))
+         (server (crdt-new-session port nil nil "s" '(crdt-write-access-fcaps)))
+         (crdt-offline-directory "/nonexistent")
+         (inhibit-message t)
+         client buffer)
+    (unwind-protect
+        (with-temp-buffer
+          (insert "abc")
+          (rename-buffer "plain")
+          (crdt--share-buffer (current-buffer) server)
+          (setq client (crdt-connect (format "127.0.0.1:%d" port) "c"))
+          (crdt-test--wait "login" (lambda () (crdt-test--has-key-p
+                                               "plain" (crdt--session-buffer-table client))))
+          (let ((crdt--session client))
+            (crdt--with-buffer-name-pull ("plain") (setq buffer (current-buffer))))
+          (crdt-test--wait "sync" (lambda () buffer))
+          (with-current-buffer buffer (goto-char 2) (insert "X"))
+          (crdt-test--wait "the edit" (lambda () (equal (buffer-string) "aXbc")))
+          (goto-char (point-max)) (insert "Y")
+          (crdt-test--wait "the reply" (lambda () (equal (with-current-buffer buffer (buffer-string))
+                                                         "aXbcY")))
+          (should-not (buffer-local-value 'crdt--durable buffer)))
+      (let ((crdt-confirm-disconnect nil))
+        (when client (crdt--stop-session client))
+        (crdt--stop-session server)))))
+
+(ert-deftest crdt-test-org-simultaneous ()
+  "Everybody comes back at the same moment after doing the same thing."
+  (crdt-test--with-server ("* TODO milk\n* TODO eggs\n")
+    (let ((clients (mapcar #'crdt-test--new-client '("a" "b" "c"))))
+      (mapc #'crdt-test--disconnect clients)
+      (dolist (client clients) (crdt-test--replace client "TODO milk" "DONE milk"))
+      (mapc #'crdt-test--allow clients)
+      (should (equal (crdt-test--converge clients) "* DONE milk\n* TODO eggs\n")))))
+
+(ert-deftest crdt-test-org-external ()
+  "The server also does this when something else changes the file."
+  (crdt-test--with-server ("* TODO milk\n* TODO eggs\n")
+    (let ((a (crdt-test--new-client "a")))
+      (crdt-test--disconnect a)
+      (crdt-test--kill-server)
+      (crdt-test--write "* DONE milk\n* TODO eggs\n")
+      (crdt-test--start-server)
+      (crdt-test--replace a "TODO milk" "DONE milk")
+      (crdt-test--restart-with-edits a)
+      (should (equal (crdt-test--converge (list a)) "* DONE milk\n* TODO eggs\n")))))
+
+(defun crdt-test--restart-with-edits (client)
+  "Crash CLIENT and start it again, so that it has to use its journal."
+  (crdt-test--crash client)
+  (crdt-test--restart client))
+
+(ert-deftest crdt-test-org-random-network ()
+  "Make random edits to an Org file while offline, and reconnect all at once."
+  (let ((seed (string-to-number (or (getenv "CRDT_TEST_SEED") "1")))
+        (rounds (string-to-number (or (getenv "CRDT_TEST_ROUNDS") "8")))
+        (crdt-test--word 0))
+    (crdt-test--seed seed)
+    (crdt-test--with-server ((crdt-test--random-org-file))
+      (let ((clients (mapcar #'crdt-test--new-client '("a" "b" "c"))))
+        (dotimes (_ rounds)
+          (let ((base (crdt-test--converge clients)))
+            (setq crdt-test--moved nil)
+            (mapc #'crdt-test--disconnect clients)
+            (dolist (client clients)
+              (with-current-buffer (crdt-test-client-buffer client)
+                (dotimes (_ (random 5)) (crdt-test--random-org-edit)))
+              (when (= 0 (random 4))
+                (crdt-test--crash client)
+                (crdt-test--restart client t)))
+            (let ((versions (mapcar #'crdt-test--text clients)))
+              (mapc #'crdt-test--allow clients)
+              (let ((result (crdt-test--converge clients)))
+                (ert-info ((format "BASE\n%s\nVERSIONS\n%s\nRESULT\n%s"
+                                   base (string-join versions "\n----\n") result))
+                  ;; conflicts from earlier rounds repeat some words
+                  (if (string-match-p "CONFLICT" base)
+                      (dolist (word (mapcan #'crdt-test--words versions))
+                        (unless (member word (crdt-test--words base))
+                          (should (member word (crdt-test--words result)))))
+                    (crdt-test--check-words base result versions)))))))))))
+
+;;; Random test
+;; Every character ever inserted is different, so we can tell exactly which ones
+;; must be in the result: all that were inserted, except for those deleted by
+;; anyone. Characters inserted together also have to stay in order.
+
+(defun crdt-test--random-edit (client inserted deleted)
+  "Edit the buffer of CLIENT, and keep track of it in INSERTED and DELETED.
+Return the inserted string, if any."
+  (with-current-buffer (crdt-test-client-buffer client)
+    (let* ((beg (+ 1 (random (1+ (buffer-size)))))
+           (end (min (point-max) (+ beg (random 5))))
+           (action (random 5))
+           (string (crdt-test--fresh-string)))
+      (when (>= action 3)
+        (seq-doseq (char (buffer-substring-no-properties beg end)) (puthash char t deleted)))
+      (cond ((< action 3)               ; often continue where we left off
+             (when (= action 0) (goto-char beg))
+             (insert string))
+            ((= action 3) (delete-region beg end) (setq string nil))
+            (t (goto-char beg)
+               (if (= beg end) (insert string)
+                 (replace-region-contents beg end (lambda () string)))))
+      (when string (seq-doseq (char string) (puthash char t inserted)))
+      string)))
+
+(defun crdt-test--check (text inserted deleted strings)
+  (let ((positions (make-hash-table)) lost duplicated resurrected)
+    (seq-do-indexed (lambda (char i)
+                      (when (gethash char positions) (push char duplicated))
+                      (when (gethash char deleted) (push char resurrected))
+                      (should (gethash char inserted))
+                      (puthash char i positions))
+                    text)
+    (maphash (lambda (char _)
+               (unless (or (gethash char deleted) (gethash char positions))
+                 (push char lost)))
+             inserted)
+    (should-not lost)
+    (should-not duplicated)
+    (should-not resurrected)
+    (dolist (string strings)
+      (let ((indices (delq nil (mapcar (lambda (char) (gethash char positions)) string))))
+        (should (equal indices (sort (copy-sequence indices) #'<)))))))
+
+(defun crdt-test--random-run (seed rounds)
+  (crdt-test--seed seed)
+  (let ((crdt-test--next-char #x10000)
+        ;; this is about the algorithm, which isn't supposed to be smart
+        (crdt-durable-org-merge nil)
+        (inserted (make-hash-table)) (deleted (make-hash-table)) strings
+        (counts (list :edits 0 :disconnects 0 :client-crashes 0 :server-crashes 0)))
+    (cl-flet ((record (string)
+                (when string
+                  (seq-doseq (char string) (puthash char t inserted))
+                  (push string strings))))
+      (crdt-test--with-server
+          ((let ((string (crdt-test--fresh-string))) (record string) string))
+        (let ((clients (mapcar #'crdt-test--new-client '("a" "b" "c"))))
+          (dotimes (_ rounds)
+            (dotimes (_ (+ 5 (random 25)))
+              (let ((client (nth (random 3) clients)))
+                (pcase (random 40)
+                  (0 (cl-incf (plist-get counts :disconnects))
+                     (crdt-test--disconnect client))
+                  (1 (crdt-test--allow client))
+                  (2 (cl-incf (plist-get counts :client-crashes))
+                     (crdt-test--crash client)
+                     (crdt-test--restart client (= 0 (random 2))))
+                  (3 (cl-incf (plist-get counts :server-crashes))
+                     (crdt-test--kill-server)
+                     (when (= 0 (random 2)) (crdt-test--settle 0.05))
+                     (crdt-test--start-server))
+                  ((or 4 5 6) (crdt-test--settle (/ (random 100) 1000.0)))
+                  (_ (cl-incf (plist-get counts :edits))
+                     (record (crdt-test--random-edit client inserted deleted))))))
+            (mapc #'crdt-test--allow clients)
+            (crdt-test--check (crdt-test--converge clients) inserted deleted strings)))))
+    counts))
+
+(ert-deftest crdt-test-random ()
+  (let ((seed (string-to-number (or (getenv "CRDT_TEST_SEED") "1")))
+        (rounds (string-to-number (or (getenv "CRDT_TEST_ROUNDS") "10"))))
+    (message "seed %d: %S" seed (crdt-test--random-run seed rounds))))
+
+(provide 'crdt-durable-test)
+;;; crdt-durable-test.el ends here

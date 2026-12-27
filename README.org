@@ -1,0 +1,299 @@
+* About this fork
+
+This is [[https://code.librehq.com/qhong/crdt.el][crdt.el]] 0.3.9, plus /durable sessions/: clients can keep editing while they're
+offline, and what they did gets merged once they're back. Everything else works
+like upstream. See "Durable sessions" in [[file:HACKING.org]] for the design.
+
+Most of the changes are in =crdt-durable.el= and =crdt-org-merge.el=, which =crdt.el=
+loads by itself.
+
+** Server
+
+#+begin_src sh
+emacs --batch -l crdt --eval '(crdt-durable-serve (list "/path/to/shared.org")
+  :port 6530 :password "..." :directory "/var/lib/crdt")'
+#+end_src
+
+- The files are plain text. Other programs may edit them, changes get merged.
+- =:directory= contains what's needed for merging offline edits. If it's lost,
+  clients can't merge what they did in the meantime. They save it to a separate
+  file, and say so.
+- SIGPIPE has to be ignored in batch mode, or the server dies when a client
+  disconnects at the wrong moment. This is the default for systemd services
+  (=IgnoreSIGPIPE==).
+- It listens on all interfaces, and doesn't encrypt anything by itself.
+
+To run it as a service, limit who can reach the port, for example with a VPN.
+
+** Client
+
+Use =crdt-connect= as usual. When the connection breaks, just keep going. The mode
+line shows =CRDT[offline:N]=, where N is the number of edits not yet sent.
+
+Emacs can also be restarted while offline, =crdt-offline-open= opens the local copy
+of a buffer. These are in =crdt-offline-directory=.
+
+The password for reconnecting is kept in memory. After a restart it has to be in
+=auth-source=, with user =crdt=.
+
+** Org files
+
+If two people changed an Org file and at least one of them was offline, it's merged
+heading by heading. The same goes for changes made to the file by other programs.
+
+| Both changed...                     | Result                                       |
+|-------------------------------------+----------------------------------------------|
+| different things                    | both changes                                 |
+| the same thing in the same way      | applied once                                 |
+| the TODO state                      | a done state wins                            |
+| tags                                | additions and removals are combined          |
+| =CLOSED=, =LAST_REPEAT=                 | the earlier and the later one, respectively  |
+| added text in the same place        | both, one after the other                    |
+| one edited, the other deleted it    | the edited version                           |
+| anything else                       | a conflict                                   |
+
+For conflicts, the version from the server stays where it is, and the other one is
+put below a =TODO CONFLICT= heading at the end of the file. This includes titles,
+dates, properties, priorities, two different states which aren't done, and changes
+to the same words of the text.
+
+TODO keywords are taken from =org-todo-keywords= and =#+TODO:= lines. If you don't use
+the same ones, put them in the file. A keyword which isn't known is treated as a
+part of the title.
+
+Set =crdt-durable-org-merge= to nil to disable all of this.
+
+** Limitations
+
+- While everybody is online, edits are combined as they arrive, character by
+  character. If two people change the same word in the same moment, they'll have to
+  sort it out themselves. This is also what happens in files other than Org.
+- If a heading is moved and mostly rewritten, it isn't recognized. Changes other
+  people made to it end up in a second copy.
+- Statistics cookies like =[1/2]= aren't updated by merging. =C-c #= does that.
+- Undo doesn't know who made a change, so undoing right after a reconnect may undo
+  someone else's. (Upstream has this problem as well.)
+- Both sides need this fork for durable sessions.
+
+** Tests
+
+#+begin_src sh
+./run-tests.sh        # everything, with 60 seeds for the random test
+./run-tests.sh 500    # more seeds
+#+end_src
+
+The tests are in =crdt-durable-test.el=. The most important ones are random:
+
+- =crdt-test-random= makes edits while crashing and disconnecting everything, then
+  checks that no text was lost, duplicated or resurrected.
+- =crdt-test-org-random= merges Org files, and checks that nothing was lost.
+- =crdt-test-org-random-network= does the same using a real server, with everybody
+  reconnecting at once.
+
+ Some bugs only show up once in a
+hundred runs, so use many seeds after changing anything about merging, storage or
+the protocol. The timing differs on every run, so a seed doesn't necessarily
+reproduce a failure. Logs of failed tests are kept.
+
+=nix-build -A emacs.crdt= (from the root of the repository) also runs the tests, but
+with only one seed.
+
+* Upstream's README
+
+* Introduction
+
+~crdt.el~ is a real-time collaborative editing environment for Emacs
+using Conflict-free Replicated Data Types.
+
+Highlights:
+- [[https://en.wikipedia.org/wiki/Conflict-free_replicated_data_type][CRDT]],
+  darling child of collaborative editing researches...
+- Share multiple buffer in one session
+- See other users' cursor and region
+- Synchronize Org mode folding status
+- Org mode integration
+- Comint derivatives integration (experimental)
+
+** Usage
+
+** Installation
+
+~crdt.el~ is now on GNU ELPA! Just =M-x package-install crdt=.
+
+Please make sure that you and your peers are on the same ~crdt.el~ minor
+version.  To upgrade, just =M-x package-reinstall crdt=, then preferably
+restart Emacs. To check your ~crdt.el~ version, =M-x crdt-version=.
+
+** Start a shared session
+
+A shared session is a place that can contains multiple buffers (or
+files), and multiple users can join to collaboratively edit those
+buffers (or files).  Think about a meeting room with some people
+working together on some papers.
+
+In some buffer, =M-x crdt-share-buffer=. Then enter session name.
+This add the current buffer to the existing session with that name.
+If no such exists, it creates a new session with the provided session
+name, and initially contains the current buffer as a shared buffer.
+
+If a new session is to be created, you need to enter port (default to 6530),
+optional password and your display name (default to your current
+=(user-full-name)=). You may also configure secure connection according to [[TLS
+connection]].
+
+Experimental: "Permissions" is a list that specifies what user are
+allow to do. The default allows running code in REPL and is intended
+for trusted users only. A safer settings is =(crdt-write-access-fcaps
+crdt-create-buffer-fcaps)= that let users modify and create (share)
+buffers. This can be customized via =crdt-default-session-permissions=.
+
+** Join a session
+
+=M-x crdt-connect=, then enter address, port, and your display name.
+
+If the server has provided the permission (this is the default case),
+connected user may also add their buffers to the session via
+=M-x crdt-share-buffer=.
+
+Connection URLs look like =ein://ipaddress:6530=. Note if you want to connect to a
+TLS port (for servers configured according to [[TLS connection]]), the URLs instead
+look like =eins://ipaddress:6540=. If the server uses default port settings,
+=ipaddress= just works.
+
+** Navigate through sessions
+
+- Sessions :: =M-x crdt-list-sessions= lists all sessions.
+  
+- Buffers :: =M-x crdt-list-buffers= lists all buffers in current
+  session.  In the displayed buffer list, press ~RET~ in the session
+  list to see buffers in the selected session.
+
+  You can also use =M-x crdt-switch-to-buffer= to interactively switch
+  to another buffer in the current session.
+
+- Users :: In a CRDT shared buffer (either server or client), =M-x crdt-list-users=
+  to list active users. In the displayed user list, press ~RET~ on an
+  entry to goto that user's cursor position.  Press ~f~ to follow that
+  user, and =C-g= or =M-x crdt-stop-follow= to stop following.
+
+  You can also use =M-x crdt-goto-next-user= and =M-x crdt-goto-prev-user=
+  to cycle through users' cursor positions from any CRDT shared buffer
+  (don't need to be in the user list buffer).
+
+** Stop sharing
+
+=M-x crdt-stop-session= stops a session you've started and disconnect
+all other users from it.  This will ask for your confirmation,
+customize =crdt-confirm-disconnect= if you want to disable it.
+
+You can also press ~k~ or ~d~ in the session list (show it by =M-x crdt-list-sessions=).
+
+=M-x crdt-stop-share-buffer= removes current buffer from its CRDT
+session (this operation is only allowed at server side). You can also
+press ~k~ or ~d~ in the buffer list.
+
+** Disconnect from a session
+
+=M-x crdt-disconnect=, then choose a session to disconnect from.
+
+You can also press ~k~ or ~d~ in the session list (show it by =M-x crdt-list-sessions=).
+
+The server Emacs has the privilege to disconnect a user from a
+session.  To do so, press ~k~ or ~d~ on an entry in the user list
+(show it by =M-x crdt-list-users=).
+
+** Fancy stuff
+   
+- Visualizing author of parts of the document ::    
+  Turn on =crdt-visualize-author-mode= to color text based on which
+  user authored it.
+
+- Synchronizing Org folding status :: Turn on
+  =crdt-org-sync-overlay-mode=. All peers that have this enabled have
+  their folding status synchronized. Peers without enabling this minor
+  mode are unaffected.
+
+- Comint integration ::
+  Just go ahead and share you comint REPL buffer! Tested: ~shell~ and
+  ~cmuscheme~.  By default, when sharing a comint buffer, ~crdt.el~
+  temporarily reset input history (as in =M-n= =M-p=) so others don't
+  spy into your =.bash_history= and alike.  You can customize this
+  behavior using variable =crdt-comint-share-input-history=.
+
+- <<TLS connection>> ::
+  Clients need no special configuration but servers need [[https://www.stunnel.org/][stunnel]] and
+  either an existing TLS certificate, or =certtool= from [[https://www.gnutls.org/][GnuTLS]] for
+  generating self-signed certificate.
+
+  For servers, configure paths =crdt-tls-certificate= and
+  =crdt-tls-private-key= (ok to leave both as default if you're going to
+  generate self-signed certificate), then set =crdt-use-stunnel= to
+  =t=. The secure port field when starting sessions (=M-x
+  crdt-share-buffer=) can then be used to specify a TLS port.
+
+  For clients, customize =crdt-default-tls= to =t= to attempt TLS
+  connection by default. If TLS connection fails, we automatically fallback
+  to plain text connection.
+
+
+** What if we don't have a public IP?
+
+There're various workaround.
+
+- You can use [[https://gitlab.com/gjedeer/tuntox][tuntox]] to proxy
+  your connection over the [[https://tox.chat][Tox]] protocol.
+  =crdt.el= has experimental built-in integration for =tuntox=.  To
+  enable it, you need to install =tuntox=, set up the custom variable
+  =crdt-tuntox-executable= accordingly (the path to your =tuntox=
+  binary), and set the custom variable =crdt-use-tuntox=.  Setting it
+  to =t= make =crdt.el= always create =tuntox= proxy for new server
+  sessions, and setting it to ='confirm= make =crdt.el= ask you every
+  time when creating new sessions.  After starting a session with
+  =tuntox= proxy, you can =M-x crdt-copy-url= to copy a URL
+  recognizable by =M-x crdt-connect= and share it to your friends.  Be
+  aware that according to my experience, =tuntox= takes significant
+  time to establish a connection (sometimes up to half a minute),
+  however it gets much faster after the connection is established.
+
+
+- You can use SSH port forwarding if you have a VPS with public IP.
+  Example usage:
+  #+BEGIN_SRC
+$ ssh -R EXAMPLE.COM:6530:127.0.0.1:6530 EXAMPLE.COM
+  #+END_SRC
+  This make your =crdt.el= session on local port =6530= accessible
+  from =EXAMPLE.COM:6530=.
+
+  Note that you need to set the following =/etc/ssh/sshd_config=
+  option on your VPS
+  #+BEGIN_SRC
+GatewayPorts yes
+  #+END_SRC
+
+- For other tunneling solutions, see https://github.com/anderspitman/awesome-tunneling
+
+** Service
+=crdt.el= uses emacs' built in =(make-network-process)= to exchange elisp messages between clients, see =crdt--format-message=.
+
+You can see these messages in within emacs with =(setq crdt--log-network-traffic t)= and outside emacs with =nc= or =telnet=.
+#+begin_src bash
+nc localhost 6530 <<< '(hello "0.3.0")'
+#+end_src
+
+Demonstrating =(hello)=, =(get)=, and =(leave)=
+#+begin_src bash
+telnet localhost 6530
+...
+(hello "0.3.0")
+
+  (login 2)(add "testfile.org") ....
+
+(get "testfile.org")
+  (sync "testfile.org" (#("FILE CONTENTS ....
+
+(leave 2)
+#+end_src
+
+** Messages
+
+hello, leave, get, cursor, overlay-move, overlay-remove, overlay-put, return, var, ready
