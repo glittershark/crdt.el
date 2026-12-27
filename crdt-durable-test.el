@@ -598,9 +598,13 @@ in a second copy.")
          (all (mapcar #'crdt-test--words versions)))
     (dolist (words all)
       (dolist (word words)
-        ;; it's new, or nobody removed it
-        (when (or (not (member word in-base))
-                  (cl-every (lambda (words) (member word words)) all))
+        ;; It's new, or not all of it was removed. Moving things around may have
+        ;; repeated it, and then everyone may have removed a different one.
+        (when (let ((count (cl-count word in-base :test #'equal)))
+                (or (= count 0)
+                    (< (cl-loop for words in all
+                                sum (max 0 (- count (cl-count word words :test #'equal))))
+                       count)))
           (should (member word in-result)))))
     (unless crdt-test--moved
       (should-not (cl-remove-if
@@ -845,6 +849,23 @@ with the variable `answer', where nil means to quit."
          (crdt-test--restart a)
          (let ((crdt-offline-directory (crdt-test-client-directory a)))
            ,@body)))))
+
+(ert-deftest crdt-test-write-to-empty-file ()
+  "Other programs can add text to an empty file, also after a restart."
+  (dolist (restart '(nil t))
+    (crdt-test--with-server ("")
+      (when restart
+        (crdt-test--kill-server)
+        (crdt-test--start-server))
+      (let ((a (crdt-test--new-client "a")))
+        (crdt-test--write "* one\n")
+        (crdt-test--wait "the new text" (lambda () (equal (crdt-test--text a) "* one\n")))
+        (should (equal (crdt-test--server-text) "* one\n"))
+        (crdt-test--write "")
+        (crdt-test--wait "the text to go" (lambda () (equal (crdt-test--text a) "")))
+        (crdt-test--write "* two\n")
+        (crdt-test--wait "the new text" (lambda () (equal (crdt-test--text a) "* two\n")))
+        (should (equal (crdt-test--server-text) "* two\n"))))))
 
 (ert-deftest crdt-test-missing-password ()
   "Without a password, wait for the user, and don't bother them."

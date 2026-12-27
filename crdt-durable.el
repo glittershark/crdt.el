@@ -711,6 +711,7 @@ in SESSION and stay the same across restarts."
          (state (crdt-durable--make-state
                  :store store :file file
                  :file-hash hash
+                 :file-stamp (and snapshot t) ; not known, but there's a base
                  :epoch (or (plist-get snapshot :epoch) (crdt-durable--random-id))
                  :devices (plist-get snapshot :devices)
                  :next-site (or (plist-get snapshot :next-site) 1)
@@ -796,7 +797,8 @@ If something else changed the file, merge that first."
            (old (crdt-durable--read-file file))
            (old-hash (and old (crdt-durable--hash old)))
            text hash ids)
-      (when (and old (crdt-durable--state-base state)
+      ;; there's a stamp if we know the base, which is nil for an empty file
+      (when (and old (crdt-durable--state-file-stamp state)
                  (not (equal old-hash (crdt-durable--state-file-hash state))))
         (crdt-durable--import old))
       (setq text (buffer-substring-no-properties (point-min) (point-max))
