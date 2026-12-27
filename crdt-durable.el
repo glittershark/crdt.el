@@ -1489,6 +1489,29 @@ It's merged once the server can be reached, which we'll keep trying."
       (when (called-interactively-p 'any) (pop-to-buffer buffer))
       buffer)))
 
+;;;###autoload
+(defun crdt-durable-connect (url &optional password)
+  "Connect to the durable server at URL, using PASSWORD if it wants one.
+If there are offline copies of its buffers, open them. In that case this
+doesn't wait for the server, and also works when it can't be reached. Calling
+this again reconnects. Return the session."
+  (let* ((url (url-recreate-url (url-generic-parse-url url)))
+         (session (crdt-durable--existing-session url))
+         (copies (and (not session)
+                      (cl-remove-if-not (lambda (copy) (equal url (plist-get copy :url)))
+                                        (crdt-offline--copies)))))
+    (dolist (copy copies)
+      (crdt-offline-open url (plist-get copy :name)))
+    (if copies
+        (let ((crdt--session (crdt-durable--existing-session url)))
+          (setq session crdt--session)
+          (crdt-list-buffers))
+      (setq session (crdt-connect url crdt-default-name)))
+    ;; The server hasn't asked for it yet, Emacs has to be idle for that
+    (when password
+      (setf (crdt--session-password session) (copy-sequence password)))
+    session))
+
 (provide 'crdt-durable)
 (require 'crdt-org-merge)
 ;;; crdt-durable.el ends here

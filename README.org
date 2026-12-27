@@ -33,6 +33,9 @@ line shows =CRDT[offline:N]=, where N is the number of edits not yet sent.
 Emacs can also be restarted while offline, =crdt-offline-open= opens the local copy
 of a buffer. These are in =crdt-offline-directory=.
 
+To use this from a command of your own, =(crdt-durable-connect URL PASSWORD)= opens the
+offline copies if there are any, and connects otherwise.
+
 The password for reconnecting is kept in memory. After a restart it has to be in
 =auth-source=, with user =crdt=.
 

@@ -766,6 +766,45 @@ Do them one at a time, so that the IDs are like those from actual editing."
           (crdt-test--reconnect a)
           (should (equal (crdt-test--converge (list a)) "very secret\n")))))))
 
+(ert-deftest crdt-test-connect-command ()
+  "`crdt-durable-connect' uses the given password, also without the server."
+  (crdt-test--with-server ("secret\n" "hunter2")
+    (cl-letf (((symbol-function 'read-passwd)
+               (lambda (&rest _) (ert-fail "asked for the password")))
+              ((symbol-function 'auth-source-pick-first-password) #'ignore))
+      (let* ((a (make-crdt-test-client :directory (crdt-test--file "a")))
+             (crdt-offline-directory (crdt-test-client-directory a))
+             (connect (lambda ()
+                        (setf (crdt-test-client-session a)
+                              (crdt-durable-connect (crdt-test--url) "hunter2"))))
+             (buffer (lambda ()
+                       (gethash "shared.org" (crdt--session-buffer-table
+                                              (crdt-test-client-session a))))))
+        (funcall connect)
+        (crdt-test--wait "login" (lambda ()
+                                   (crdt-test--has-key-p
+                                    "shared.org" (crdt--session-buffer-table
+                                                  (crdt-test-client-session a)))))
+        (let ((crdt--session (crdt-test-client-session a)))
+          (crdt--with-buffer-name-pull ("shared.org")
+            (setf (crdt-test-client-buffer a) (current-buffer))))
+        (crdt-test--wait "attachment" (lambda () (and (crdt-test-client-buffer a)
+                                                      (crdt-test--online-p a))))
+        ;; again, while connected
+        (let ((session (crdt-test-client-session a)))
+          (should (eq session (funcall connect))))
+        (crdt-test--insert a 1 "very ")
+        (should (equal (crdt-test--converge (list a)) "very secret\n"))
+        ;; "restart" Emacs while the server is down
+        (crdt-test--kill-server)
+        (crdt-test--crash a)
+        (funcall connect)
+        (setf (crdt-test-client-buffer a) (funcall buffer))
+        (should (equal (crdt-test--text a) "very secret\n"))
+        (crdt-test--insert a 1 "still ")
+        (crdt-test--start-server "hunter2")
+        (should (equal (crdt-test--converge (list a)) "still very secret\n"))))))
+
 (ert-deftest crdt-test-silent-connection ()
   "A connection which stops responding is noticed."
   (crdt-test--with-server ("x\n")
