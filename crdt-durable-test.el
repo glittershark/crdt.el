@@ -759,6 +759,26 @@ Do them one at a time, so that the IDs are like those from actual editing."
     (should (= 16 (length (crdt--generate-nonce))))
     (should-not (equal (crdt--generate-nonce) (crdt--generate-nonce)))))
 
+(ert-deftest crdt-test-read-only ()
+  "An offline copy is writable once the server lets us write."
+  (crdt-test--with-server ("some text\n")
+    (let ((a (crdt-test--new-client "a")))
+      ;; an offline copy from when we weren't allowed to write
+      (with-current-buffer (crdt-test-client-buffer a)
+        (setq crdt--site-id nil)
+        (crdt-durable--save))
+      (crdt-test--crash a)
+      (crdt-test--restart a t)
+      (with-current-buffer (crdt-test-client-buffer a)
+        (should-not crdt--site-id)
+        (should buffer-read-only))
+      (crdt-test--reconnect a)
+      (crdt-test--wait "write access"
+                       (lambda () (not (buffer-local-value 'buffer-read-only
+                                                           (crdt-test-client-buffer a)))))
+      (crdt-test--insert a 1 "new ")
+      (should (equal (crdt-test--converge (list a)) "new some text\n")))))
+
 (ert-deftest crdt-test-password ()
   (crdt-test--with-server ("secret\n" "hunter2")
     (cl-letf (((symbol-function 'read-passwd) (lambda (&rest _) (copy-sequence "hunter2")))

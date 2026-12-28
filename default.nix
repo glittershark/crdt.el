@@ -8,7 +8,7 @@ lib.makeOverridable (
 
   emacsPackages.trivialBuild {
     pname = "crdt";
-    version = "0.3.9-durable";
+    version = "0.3.11-durable";
 
     src = lib.sourceFilesBySuffices ./. [ ".el" ];
 
