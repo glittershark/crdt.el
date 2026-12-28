@@ -13,7 +13,8 @@
 ;;
 ;; - Syncthing replaces the file, without making a conflict file. It only does
 ;;   that if the phone had seen everything we did, so that's the version we put
-;;   there last.
+;;   there last. But an app may still have shown an older one, and overwritten the
+;;   file anyway. If it looks like that, we use the older one.
 ;;
 ;; - There's a conflict file. The phone had an older version, but we don't know
 ;;   which. So we keep the old ones, and take the one which has the most in
@@ -30,6 +31,8 @@
 ;;; Code:
 
 (require 'crdt)
+
+(defvar crdt-durable--diff-tokens)
 
 (defcustom crdt-phone-interval 1
   "Seconds between checks for changes made by phones."
@@ -57,6 +60,14 @@ Resolving it can change several files, and we want to see all of that."
   "How many old versions of a file to keep for merging what a phone does."
   :type 'integer
   :group 'crdt)
+
+(defcustom crdt-phone-max-stale-versions 300
+  "How many old versions an app may still have open when it changes a file."
+  :type 'integer
+  :group 'crdt)
+
+(defvar crdt-phone--burst 60
+  "Versions made within this many seconds of the last are considered one change.")
 
 (cl-defstruct (crdt-phone (:constructor crdt-phone--make))
   name directory
@@ -228,6 +239,16 @@ If there are several, we can't tell whether the phone had more than the first."
   (cl-find (crdt-durable--hash text) (crdt-phone--file-versions file)
            :key #'crdt-phone--version-choice :test #'equal :from-end t))
 
+(defun crdt-phone--oldest-choice (file)
+  "Return the first version of FILE with a conflict file since the phone's last edit.
+If we crashed before writing the current conflict file, the phone only had an
+earlier one."
+  (cl-loop with oldest
+           for version in (crdt-phone--file-versions file)
+           until (crdt-phone--version-base version)
+           when (crdt-phone--version-choice version) do (setq oldest version)
+           finally return oldest))
+
 (defun crdt-phone--line-counts (text)
   "Return a table of the lines of TEXT which tell us where it came from.
 Two people may well do the same to a heading, like marking it as done, or
@@ -288,11 +309,6 @@ a conflict file. If non-nil, UNSEEN is a version it hadn't seen."
                                 (equal (crdt-phone--version-hash version)
                                        (crdt-phone--version-hash unseen))))
                           versions)))
-    ;; the phone doesn't have any more what went into a conflict file
-    (setq versions (cl-remove-if (lambda (version)
-                                   (and (crdt-phone--version-seq version)
-                                        (not (crdt-phone--version-base version))))
-                                 versions))
     ;; Only what's in TEXT tells us what the phone had. If something is missing,
     ;; it may have deleted it, or never have seen it. So if there are several,
     ;; take the oldest one. If that's wrong, the phone seems to have done what
@@ -304,6 +320,121 @@ a conflict file. If non-nil, UNSEEN is a version it hadn't seen."
                              (car (crdt-phone--read-version file version))))))
         (when (or (not best) (>= common best-common))
           (setq best version best-common common))))))
+
+(defun crdt-phone--subtract-lines (a b)
+  "Return the strings of list A which aren't in list B, or more often than there."
+  (let ((counts (make-hash-table :test 'equal)))
+    (dolist (line b) (cl-incf (gethash line counts 0)))
+    (cl-remove-if (lambda (line) (<= 0 (cl-decf (gethash line counts 0)))) a)))
+
+(defun crdt-phone--line-words (line)
+  "Return the words of LINE, without what many headings have in common."
+  (let ((case-fold-search nil))
+    (split-string (replace-regexp-in-string
+                   (rx bos (+ "*") (+ blank) (? (+ (any upper "-")) (+ blank))) "" line t t)
+                  "[^[:alnum:]]+" t)))
+
+(defun crdt-phone--date-line-p (line)
+  (let ((case-fold-search nil))
+    (string-match-p (rx bos (* blank) (or "SCHEDULED" "DEADLINE" "CLOSED") ":") line)))
+
+(defun crdt-phone--distance (old new)
+  "Return how much was changed to get from OLD to NEW, roughly in characters.
+Moving lines doesn't count. A line which was edited still has some of its words."
+  (let* ((a (split-string old "\n" t)) (b (split-string new "\n" t))
+         (removed (crdt-phone--subtract-lines a b)) (added (crdt-phone--subtract-lines b a))
+         (removed-dates (cl-count-if #'crdt-phone--date-line-p removed))
+         (added-dates (cl-count-if #'crdt-phone--date-line-p added))
+         ;; These are long, but matter less than any text. Changing one is a bit
+         ;; less than adding it.
+         (distance (+ (* 4 (min removed-dates added-dates))
+                      (* 5 (abs (- removed-dates added-dates))))))
+    (setq added (mapcar (lambda (line) (cons line (crdt-phone--line-words line)))
+                        (cl-remove-if #'crdt-phone--date-line-p added)))
+    (dolist (line (cl-remove-if #'crdt-phone--date-line-p removed))
+      (let ((words (crdt-phone--line-words line)) (best 0) match)
+        (dolist (other added)
+          (let ((common (length (cl-intersection words (cdr other) :test #'equal))))
+            (when (> common best) (setq best common match other))))
+        (if (not match) (cl-incf distance (length line))
+          (setq added (delq match added))
+          (cl-loop for (beg end new-beg new-end)
+                   in (crdt-durable--diff-strings line (car match) crdt-durable--diff-tokens)
+                   do (cl-incf distance (+ (- end beg) (- new-end new-beg)))))))
+    (dolist (line added distance) (cl-incf distance (length (car line))))))
+
+(defun crdt-phone--version-saved (file version)
+  "Return when we saved VERSION of FILE."
+  (or (crdt-phone--time (crdt-phone--version-file file (crdt-phone--version-number version))) 0))
+
+(defun crdt-phone--opened-version (file text current)
+  "Return the version of FILE an app probably had open when it wrote TEXT.
+It replaced version CURRENT, so the phone had that. But an app which opened the
+file earlier may not have loaded it, and would undo everything it didn't know.
+
+When in doubt, that's what we assume. If it's wrong, something the user deleted
+comes back, or they get to choose between two versions."
+  (let* ((last (crdt-phone--version-number current))
+         ;; the app knows what it wrote itself, and what the user chose
+         (first (apply #'max (or (crdt-phone--file-resolved file) 0)
+                       (cl-loop for version in (crdt-phone--file-versions file)
+                                when (crdt-phone--version-base version)
+                                collect (crdt-phone--version-number version))))
+         ;; newest first
+         (versions (seq-take (cl-remove-if-not
+                              (lambda (version)
+                                (<= first (crdt-phone--version-number version) last))
+                              (crdt-phone--file-versions file))
+                             crdt-phone-max-stale-versions))
+         (hash (crdt-durable--hash text))
+         (same (cl-position hash versions :key #'crdt-phone--version-hash :test #'equal)))
+    (cond
+     ((or (null (cdr versions)) (equal same 0)
+          ;; what's in the conflict file is based on what's next to it
+          (crdt-phone--find-choice file text))
+      current)
+     ;; It went back to exactly that one, so it knew about the change after it. If
+     ;; that's an older one, it may not have known about later changes.
+     (same
+      (let* ((newer (nreverse (seq-take versions same))) (result (pop newer)))
+        (while (and newer (< (- (crdt-phone--version-saved file (car newer))
+                                (crdt-phone--version-saved file result))
+                             crdt-phone--burst))
+          (setq result (pop newer)))
+        result))
+     (t
+      (let ((mine (crdt-phone--line-counts text))
+            (known (make-hash-table :test 'equal))
+            candidates best)
+        ;; oldest first
+        (dolist (version (reverse versions))
+          (let* ((old (car (crdt-phone--read-version file version)))
+                 (counts (crdt-phone--line-counts old)))
+            ;; a line from this version proves that the app had it, or a newer one
+            (when (cl-loop for line being the hash-keys of counts using (hash-values count)
+                           thereis (and (> count (gethash line known 0))
+                                        (> (gethash line mine 0) (gethash line known 0))))
+              (setq candidates nil))
+            (maphash (lambda (line count)
+                       (puthash line (max count (gethash line known 0)) known))
+                     counts)
+            (push (list version old counts) candidates)))
+        ;; newest first
+        (pcase-dolist (`(,version ,old ,counts) candidates)
+          (let ((distance (crdt-phone--distance old text)))
+            (when (or (not best)
+                      (< distance (nth 1 best))
+                      ;; no way to tell, but it matters
+                      (and (= distance (nth 1 best))
+                           (not (crdt-phone--same-lines-p counts (nth 2 best)))))
+              (setq best (list version distance counts)))))
+        (car best))))))
+
+(defun crdt-phone--same-lines-p (a b)
+  "Whether A and B, two tables of lines, are the same."
+  (and (= (hash-table-count a) (hash-table-count b))
+       (cl-loop for line being the hash-keys of a using (hash-values count)
+                always (eql count (gethash line b)))))
 
 (defun crdt-phone--conflict-files (file)
   "Return the conflict files for FILE."
@@ -339,9 +470,10 @@ a conflict file. If non-nil, UNSEEN is a version it hadn't seen."
 (defun crdt-phone--last-seq (device)
   (cddr (assoc device (crdt-durable--state-devices crdt--durable))))
 
-(defun crdt-phone--merge (phone file text version time in-file)
+(defun crdt-phone--merge (phone file text version time replaced)
   "Merge TEXT, which PHONE made from VERSION of FILE, into the current buffer.
-TIME is when it did that. IN-FILE is non-nil unless it was in a conflict file.
+TIME is when it did that. REPLACED is the version TEXT replaced in the file, or
+nil if it was in a conflict file.
 Return the number of the version for TEXT."
   (let* ((device (crdt-phone--device phone))
          (seq (1+ (crdt-phone--last-seq device)))
@@ -377,7 +509,7 @@ Return the number of the version for TEXT."
     ;; merged.
     (setf (crdt-phone--file-next file) (cons seq conflict))
     (setq number (crdt-phone--add-version file text new-ids seq time
-                                          (and in-file (crdt-phone--version-number version))))
+                                          (and replaced (crdt-phone--version-number replaced))))
     ;; a single entry, so that it's either done or not
     (crdt-durable--append (list device seq (cons 'batch messages)))
     (setf (cddr (assoc device (crdt-durable--state-devices crdt--durable))) seq)
@@ -515,7 +647,9 @@ move the file out of the way, and look at what we got."
                  (setf (crdt-phone--conflict-text conflict) other)))
               ;; deleted, so it's resolved
               ((crdt-phone--conflict-written conflict)
-               (let ((version (crdt-phone--find-choice file (crdt-phone--conflict-text conflict))))
+               (let ((version (or (crdt-phone--find-choice
+                                   file (crdt-phone--conflict-text conflict))
+                                  (crdt-phone--oldest-choice file))))
                  (setf (crdt-phone--file-resolved file)
                        (and version (crdt-phone--version-number version))))
                (crdt-phone--drop-conflict file)))))
@@ -564,28 +698,28 @@ move the file out of the way, and look at what we got."
   (let ((attributes (file-attributes path)))
     (and attributes (float-time (file-attribute-modification-time attributes)))))
 
-(defun crdt-phone--merge-unknown (phone file text version time in-file unseen)
-  "Merge TEXT from PHONE into the current buffer. It's based on VERSION of FILE.
-If that's nil, guess. TIME and UNSEEN are like in `crdt-phone--closest-version'.
-IN-FILE is non-nil unless it was in a conflict file. Return the number of the
-version for TEXT."
-  (unless version
-    (setq version
-          (or
-           ;; The user chose what was in our conflict file. If that's still there,
-           ;; it may just have saved its version again without having seen it.
-           (and (not (crdt-phone--file-conflict file))
-                (crdt-phone--find-choice file text))
-           (crdt-phone--closest-version file text time in-file unseen))))
-  (cond
-   ((and version
-         (not (and (crdt-phone--file-incomplete file)
-                   (eq version (car (last (crdt-phone--file-versions file)))))))
-    (crdt-phone--merge phone file text version time in-file))
-   (t
-    ;; it may be based on a version we don't have any more
-    (crdt-phone--add-conflict file text)
-    (crdt-phone--file-current file))))
+(defun crdt-phone--merge-unknown (phone file text replaced time in-file unseen)
+  "Merge TEXT from PHONE into the current buffer. It replaced REPLACED in FILE.
+If that's nil, we don't know which version the phone had. TIME and UNSEEN are
+like in `crdt-phone--closest-version'. IN-FILE is non-nil unless it was in a
+conflict file. Return the number of the version for TEXT."
+  (let ((version
+         (cond
+          (replaced (crdt-phone--opened-version file text replaced))
+          ;; The user chose what was in our conflict file. If that's still there,
+          ;; it may just have saved its version again without having seen it.
+          ((and (not (crdt-phone--file-conflict file))
+                (crdt-phone--find-choice file text)))
+          ((crdt-phone--closest-version file text time in-file unseen)))))
+    (cond
+     ((and version
+           (not (and (crdt-phone--file-incomplete file)
+                     (eq version (car (last (crdt-phone--file-versions file)))))))
+      (crdt-phone--merge phone file text version time (or replaced (and in-file version))))
+     (t
+      ;; it may be based on a version we don't have any more
+      (crdt-phone--add-conflict file text)
+      (crdt-phone--file-current file)))))
 
 (defun crdt-phone--write-changes (file old)
   "Update FILE, which contains OLD, and its conflict file. Return nil if we can't."

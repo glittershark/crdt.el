@@ -422,6 +422,9 @@ The result is like that of `crdt-durable--diff', but uses string indices."
                                        (+ b2 (nth 2 hunk)) (+ e2 (nth 2 hunk))))
          else collect hunk)))))
 
+(defconst crdt-durable--diff-tokens '(".*\n\\|.+" "[[:alnum:]]+\\|[ \t]+\\|\\(?:.\\|\n\\)")
+  "How to split text for `crdt-durable--diff-strings': lines, then words.")
+
 (defun crdt-durable--import-messages (base text)
   "Return the edits which turn BASE, a dump, into TEXT.
 Each has the form (MESSAGE DELETED), like in the list of pending edits.
@@ -440,7 +443,7 @@ Must be called in a durable buffer with write access."
        ;; going backwards keeps the positions valid
        in (nreverse (crdt-durable--diff-strings
                      (buffer-string) text
-                     '(".*\n\\|.+" "[[:alnum:]]+\\|[ \t]+\\|\\(?:.\\|\n\\)")))
+                     crdt-durable--diff-tokens))
        for pos = (1+ beg)
        when (< beg end)
        collect (let ((length (- end beg)))

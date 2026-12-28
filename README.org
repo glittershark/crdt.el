@@ -118,8 +118,12 @@ conflict, and is kept up to date. Apps like Bloom can show it. Edit the file as 
 - Deleting a whole file on the phone doesn't do anything, it comes back.
 - If both sides changed the file at the same time, the server has to guess what the phone
   had before. When in doubt, it assumes that the phone hadn't seen something. So something
-  deleted on the phone may come back, or going back to an old state may be ignored. It
-  shouldn't lose text.
+  deleted on the phone may come back, or going back to an old state may be ignored.
+- Apps can keep showing an old version of an open file. When Bloom says that the file
+  changed on disk, "reload" is always safe. After "overwrite", the server tries to
+  recognize the old version, and merges the edit from there. That's a guess as well: in
+  rare cases (deleting a lot in the same edit, for example), what others wrote since then
+  is lost.
 
 ** Limitations
 
@@ -146,7 +150,9 @@ The tests are in =crdt-durable-test.el=. The most important ones are random:
   checks that no text was lost, duplicated or resurrected.
 - =crdt-test-org-random= merges Org files, and checks that nothing was lost.
 - =crdt-test-phone-random= edits the files on the server and a phone, with a simulated
-  Syncthing in between, and crashes the server in the middle of things.
+  Syncthing in between, and crashes the server in the middle of things. It also overwrites
+  files with edited old versions. Some of these can't be recognized, so about 2 of 1000
+  seeds fail (7783 and 7854, for example). More than that is a bug.
 - =crdt-test-org-random-network= does the same using a real server, with everybody
   reconnecting at once.
 

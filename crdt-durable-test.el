@@ -1599,6 +1599,54 @@ with the variable `answer', where nil means to quit."
               (should (equal (crdt-test--phone-text each) "* TODO a1 there\n* TODO b2\n"))
               (should-not (crdt-test--phone-conflict each)))))))))
 
+(ert-deftest crdt-test-phone-stale-app ()
+  "An app overwrites the file with an edit of an older version it had open."
+  (cl-flet ((run (start edits written result &optional conflict)
+              (ert-info ((format "%S" (list start edits written)))
+                (crdt-test--with-phone (start)
+                  (dolist (text edits)
+                    (with-current-buffer buffer
+                      (replace-region-contents (point-min) (point-max) (lambda () text)))
+                    (crdt-test--phone-round phone))
+                  (should (equal (crdt-test--phone-text phone) (car (last edits))))
+                  (crdt-test--put (crdt-test--phone-path phone) written)
+                  (crdt-test--phone-round phone)
+                  (should (equal (crdt-test--buffer-text buffer) result))
+                  (let ((file (crdt-test--phone-conflict phone)))
+                    (should (equal conflict (and file (crdt-test--read file)))))))))
+    ;; it didn't know about what was added, changed or deleted
+    (run "* TODO a\n* TODO b\n" '("* TODO a\n* TODO b\n* TODO new\n")
+         "* DONE a\n* TODO b\n" "* DONE a\n* TODO b\n* TODO new\n")
+    (run "* TODO a\n* TODO b\n" '("* TODO a\n* TODO b\n* TODO n\n" "* TODO a\n* TODO b\n* TODO n\n* m\n")
+         "* TODO a!\n* TODO b\n" "* TODO a!\n* TODO b\n* TODO n\n* m\n")
+    (run "* TODO a\n* TODO b\n" '("* TODO a\n* TODO b\n* TODO n\n" "* TODO a\n* TODO b\n* TODO n\n* m\n")
+         "* TODO a!\n* TODO b\n* TODO n\n" "* TODO a!\n* TODO b\n* TODO n\n* m\n")
+    (run "* TODO a\n* TODO b\n" '("* DONE a\n* TODO b\n")
+         "* TODO a\n* TODO b!\n" "* DONE a\n* TODO b!\n")
+    (run "* TODO a\n* TODO b\n* TODO c\n" '("* TODO a\n* TODO c\n")
+         "* TODO a\n* TODO b\n* DONE c\n" "* TODO a\n* DONE c\n")
+    (run "* TODO call mom\n" '("* TODO call mom on friday\n")
+         "* TODO call mom soon\n" "* TODO call mom on friday\n" "* TODO call mom soon\n")
+    ;; it did
+    (run "* TODO a\n* TODO b\n" '("* TODO a\n* TODO b\n* TODO new\n")
+         "* TODO a\n* TODO b\n" "* TODO a\n* TODO b\n")
+    (run "* TODO a\n" '("* TODO a\n* TODO ne\n" "* TODO a\n* TODO new\n")
+         "* TODO a\n" "* TODO a\n")
+    (run "* TODO a\n* TODO b\n" '("* DONE a\n* TODO b\n")
+         "* TODO a\n* TODO b\n" "* TODO a\n* TODO b\n")
+    (run "* TODO a\n* TODO b\n" '("* TODO a\n* TODO b\n* TODO n\n* TODO m\n")
+         "* DONE a\n* TODO b\n* TODO m\n" "* DONE a\n* TODO b\n* TODO m\n")
+    (run "* TODO a\n* TODO b\n" '("* DONE a\n* TODO b\n" "* DONE a\n* TODO b\n* TODO n\n")
+         "* TODO a\n* TODO b\n* TODO n\n" "* TODO a\n* TODO b\n* TODO n\n")
+    (run "* TODO call mom\n* TODO b\n" '("* TODO call mom on friday\n* TODO b\n")
+         "* TODO call mom on friday at 5\n* TODO b\n" "* TODO call mom on friday at 5\n* TODO b\n")
+    (run "* TODO a\n" '("* TODO a\n* TODO buy milk\n")
+         "* TODO a\n* TODO buy oat milk\n" "* TODO a\n* TODO buy oat milk\n")
+    (run "* TODO a\n* TODO b\n" '("* TODO a\nSCHEDULED: <2026-12-28 Mon>\n* TODO b\n"
+                                  "* TODO a\nSCHEDULED: <2026-12-29 Tue>\n* TODO b\n")
+         "* TODO a\nSCHEDULED: <2026-12-30 Wed>\n* TODO b\n"
+         "* TODO a\nSCHEDULED: <2026-12-30 Wed>\n* TODO b\n")))
+
 (defun crdt-test--track-edit (function text must)
   "Return the result of calling FUNCTION in a buffer with TEXT.
 MUST is a hash table with the words which have to survive. Update that."
@@ -1623,7 +1671,9 @@ MUST is a hash table with the words which have to survive. Update that."
   (let* ((seed (string-to-number (or (getenv "CRDT_TEST_SEED") "1")))
          (steps (* 10 (string-to-number (or (getenv "CRDT_TEST_ROUNDS") "8"))))
          (crdt-test--phone-names (if (cl-evenp seed) '("phone" "phone2") '("phone")))
-         (crdt-test--word 0) (must (make-hash-table :test 'equal)) trace)
+         (crdt-test--word 0) (must (make-hash-table :test 'equal)) trace
+         (crdt-phone--burst 0)          ; everything happens at once here
+         (apps (make-hash-table)))      ; what an app on each phone has open
     (crdt-test--seed seed)
     (crdt-test--with-phone ((crdt-test--random-org-file))
       (cl-flet ((check ()
@@ -1640,7 +1690,7 @@ MUST is a hash table with the words which have to survive. Update that."
                                  (when (eq state 'added) (should (member word words))))
                                must)))))
         (dotimes (_ steps)
-          (let* ((action (random 14))
+          (let* ((action (random 17))
                  (index (if (cdr phones) (random (length phones)) 0))
                  (phone (nth index phones)))
             (push (if (cdr phones) (cons action index) action) trace)
@@ -1653,9 +1703,22 @@ MUST is a hash table with the words which have to survive. Update that."
               ((or 3 4 5)
                (let ((text (crdt-test--phone-text phone)))
                  (when text
-                   (crdt-test--put (crdt-test--phone-path phone)
-                                   (crdt-test--track-edit #'crdt-test--random-org-edit
-                                                          text must)))))
+                   (setq text (crdt-test--track-edit #'crdt-test--random-org-edit text must))
+                   (puthash phone text apps)
+                   (crdt-test--put (crdt-test--phone-path phone) text))))
+              (14 (puthash phone (crdt-test--phone-text phone) apps))
+              ((or 15 16)
+               ;; it doesn't care whether the file changed
+               (let* ((text (gethash phone apps))
+                      (new (and text (crdt-test--track-edit #'crdt-test--random-org-edit
+                                                            text must))))
+                 (unless (equal text new)
+                   (puthash phone new apps)
+                   (crdt-test--put (crdt-test--phone-path phone) new)
+                   ;; If it did that several times before the server sees it, there may
+                   ;; be nothing left which tells what it had open
+                   (crdt-test--sync-phone phone)
+                   (crdt-test--phone-server-sync))))
               ((or 6 7) (crdt-test--phone-server-sync))
               (8 (crdt-test--scan phone 'server))
               (9 (crdt-test--scan phone 'phone))
@@ -1687,7 +1750,8 @@ MUST is a hash table with the words which have to survive. Update that."
                                                  (crdt-test--words text) must)
                        (crdt-test--track-words (crdt-test--words text)
                                                (crdt-test--words other) must)
-                       (crdt-test--put (crdt-test--phone-path phone) other)))))))))
+                       (crdt-test--put (crdt-test--phone-path phone) other))
+                     (puthash phone (crdt-test--phone-text phone) apps))))))))
         (check)))))
 
 ;;; Random test

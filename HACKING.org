@@ -435,6 +435,22 @@ one which shares the most lines with the phone's text. A line that's missing pro
 nothing. When there's a tie, take the oldest: too old a version causes needless conflicts,
 but too new a version makes it look like the phone deleted what it never had.
 
+That the phone had our last version doesn't mean that the app did. Bloom doesn't reload
+an open file, and offers to overwrite it with what it has, which would undo everybody
+else's edits. So =crdt-phone--opened-version= looks for the version the app had open:
+
+- It can't be older than the last text which came from the phone.
+- If the text contains a line that was new in some version, it's not older than that one.
+- If it's exactly an older version, that was done on purpose, so it's undone.
+- Otherwise, take the version which needs the smallest change to get to the text, and the
+  older one if there's a tie.
+
+A mistake in one direction ignores a deletion, or asks the user needlessly. That happened
+for about 1.5% of normal edits in the random test, mostly when deleting something
+somebody else had just changed. A mistake in the other direction loses text. That needs an
+overwrite where the user also deleted or rewrote about as much as the others had added, so
+nothing tells these apart.
+
 The state is saved so that crashing at any point is fine: first the version made by the
 phone and the conflict it will cause, then the edits (as a single journal entry), then
 everything else. The former is ignored if the edits aren't in the journal.
