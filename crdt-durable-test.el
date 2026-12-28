@@ -1012,6 +1012,240 @@ with the variable `answer', where nil means to quit."
                           (should (member word (crdt-test--words result)))))
                     (crdt-test--check-words base result versions)))))))))))
 
+;;; Files
+
+(defvar org-agenda-files)
+(defvar org-id-track-globally)
+(defvar org-refile-targets)
+(defvar org-agenda-window-setup)
+(defvar org-capture-bookmark)
+(defvar org-refile-use-cache)
+(defvar org-bookmark-names-plist)
+(defvar org-capture-templates)
+
+(cl-defmacro crdt-test--with-files ((text) &rest body)
+  "Run BODY after connecting to a server which shares TEXT.
+`path' is the file it appears in, `other' an unrelated one, `place' the place."
+  (declare (indent 1))
+  `(crdt-test--with-server (,text "hunter2")
+     (let* ((crdt-files--list nil)
+            (crdt-files-save-delay 0.05)
+            (crdt-offline-save-delay 0.05)
+            (crdt-offline-directory (crdt-test--file "client"))
+            (directory (crdt-test--file "files/"))
+            (path (expand-file-name "shared.org" directory))
+            (other (crdt-test--file "private.org"))
+            (org-agenda-files (list directory other))
+            (org-id-track-globally nil)
+            (enable-local-variables nil)
+            (place (crdt-files-add directory (crdt-test--url)
+                                   :password-command '("printf" "hunter2\\nuser: x\\n"))))
+       (ignore place)
+       (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest args) (error "Asked: %S" args)))
+                 ((symbol-function 'y-or-n-p) (lambda (&rest args) (error "Asked: %S" args)))
+                 ((symbol-function 'read-passwd) (lambda (&rest args) (error "Asked: %S" args)))
+                 ((symbol-function 'ask-user-about-supersession-threat)
+                  (lambda (&rest args) (error "Asked: %S" args))))
+         (let ((coding-system-for-write 'utf-8-unix))
+           (write-region "* TODO private\n" nil other nil 'silent))
+         (unwind-protect (progn ,@body)
+           (let ((buffer (find-buffer-visiting other)))
+             (when buffer (with-current-buffer buffer
+                            (set-buffer-modified-p nil) (kill-buffer)))))))))
+
+(defun crdt-test--files-wait (path text)
+  "Wait until the file at PATH, its buffer and the server have the same, with TEXT."
+  (crdt-test--wait
+   (format "%s in the file" text)
+   (lambda ()
+     (let ((server (crdt-test--server-text)) (buffer (get-file-buffer path)))
+       (and (string-search text server)
+            (equal server (crdt-durable--read-file path))
+            (or (not buffer)
+                (and (not (buffer-modified-p buffer))
+                     (equal server (with-current-buffer buffer
+                                     (save-restriction (widen) (buffer-string)))))))))))
+
+(ert-deftest crdt-test-files ()
+  "Shared buffers can be used like files."
+  (crdt-test--with-files ("* TODO ä\n* b\n")
+    ;; nothing there yet, and it doesn't make a file which isn't shared
+    (should-error (find-file-noselect path) :type 'user-error)
+    ;; that has connected it
+    (crdt-test--wait "the file" (lambda () (file-exists-p path)))
+    (crdt-test--files-wait path "ä")
+    (let ((buffer (find-file-noselect path)))
+      (should (eq buffer (find-file-noselect (abbreviate-file-name path) nil nil t)))
+      (should (eq buffer (find-buffer-visiting path)))
+      (with-current-buffer buffer
+        (should (equal (buffer-name) "shared.org"))
+        (should (derived-mode-p 'org-mode))
+        (should-not buffer-read-only)
+        (goto-char (point-max))
+        (insert "* c\n")
+        (save-buffer)
+        (should-not (buffer-modified-p))
+        (should (string-search "* c\n" (crdt-durable--read-file path)))
+        (crdt-test--files-wait path "* c\n")
+        ;; the major mode doesn't matter
+        (fundamental-mode) (org-mode)
+        (should (equal buffer-file-name path))
+        (insert "* d\n")
+        (crdt-test--files-wait path "* d\n"))
+      ;; what exiting Emacs does
+      (with-current-buffer buffer
+        (insert "* d2\n")
+        (save-some-buffers)
+        (should-not (buffer-modified-p)))
+      (crdt-test--files-wait path "* d2\n")
+      ;; someone writes to the copy
+      (set-file-modes path #o600)
+      (write-region "nonsense" nil path nil 'silent)
+      (with-current-buffer buffer (insert "* e\n") (save-buffer))
+      (crdt-test--files-wait path "* e\n")
+      (should-error (find-file-noselect (concat directory "new.org")) :type 'user-error)
+      ;; killing it doesn't ask anything, and it can be opened again
+      (with-current-buffer buffer (insert "* f\n"))
+      (should (kill-buffer buffer))
+      (should-not (buffer-live-p buffer))
+      (should (string-search "* f\n" (crdt-durable--read-file path)))
+      (setq buffer (find-file-noselect path))
+      (with-current-buffer buffer (should (string-search "* f\n" (buffer-string))))
+      (crdt-test--files-wait path "* f\n")
+      ;; stop sharing
+      (crdt--stop-session (buffer-local-value 'crdt--session buffer))
+      (should-not (buffer-file-name buffer))
+      (kill-buffer buffer))))
+
+(ert-deftest crdt-test-files-offline ()
+  "The offline copy is used until we're connected, without asking for anything."
+  (crdt-test--with-files ("* TODO a\n")
+    (crdt-files-connect)
+    (crdt-test--wait "the file" (lambda () (file-exists-p path)))
+    (crdt-test--files-wait path "a")
+    (let ((buffer (find-file-noselect path)))
+      (with-current-buffer buffer (crdt-durable--save))
+      ;; like restarting Emacs
+      (crdt--stop-session (buffer-local-value 'crdt--session buffer))
+      (kill-buffer buffer))
+    (setq place (crdt-files-add directory (crdt-test--url)
+                                :password-command '("printf" "hunter2")))
+    (let ((buffer (find-file-noselect path)) state)
+      (with-current-buffer buffer
+        (setq state crdt--durable)
+        (goto-char (point-max))
+        (insert "* offline\n")
+        (save-buffer)
+        (crdt-test--settle 0.5)
+        (should-not (crdt-durable--state-attached state))
+        (should-not (string-search "offline" (crdt-test--server-text)))
+        (should (string-search "offline" (crdt-durable--read-file path)))
+        ;; the user looks at it
+        (set-window-buffer (selected-window) buffer)
+        (run-hook-with-args 'window-buffer-change-functions (selected-window))
+        (crdt-test--files-wait path "* offline\n")))))
+
+(ert-deftest crdt-test-files-unsent ()
+  "Edits which weren't sent before Emacs was closed are sent once it's back."
+  (crdt-test--with-files ("* TODO a\n")
+    (crdt-files-connect)
+    (crdt-test--wait "the file" (lambda () (file-exists-p path)))
+    (crdt-test--files-wait path "a")
+    (let ((buffer (find-file-noselect path)))
+      (with-current-buffer buffer
+        (delete-process (crdt--session-network-process crdt--session))
+        (crdt-test--wait "going offline" #'crdt-durable--detached-p)
+        (goto-char (point-max))
+        (insert "* unsent\n")
+        (crdt-durable--save))
+      (crdt--stop-session (buffer-local-value 'crdt--session buffer))
+      (kill-buffer buffer))
+    (should-not (string-search "unsent" (crdt-test--server-text)))
+    (setq place (crdt-files-add directory (crdt-test--url)
+                                :password-command '("printf" "hunter2")))
+    ;; without opening it
+    (crdt-files--connect place)
+    (crdt-test--files-wait path "* unsent\n")))
+
+(ert-deftest crdt-test-files-password-fails ()
+  "If there's no password, say so once, and try again when asked to."
+  (crdt-test--with-files ("* a\n")
+    (setf (crdt-files--place-password-command place) '("false"))
+    (crdt-files--connect place)
+    (crdt-test--wait "the command" (lambda () (not (process-live-p (crdt-files--place-process place)))))
+    (crdt-files--connect place)
+    (should-not (process-live-p (crdt-files--place-process place)))
+    (setf (crdt-files--place-password-command place) '("/does/not/exist"))
+    (crdt-files-connect)
+    (setf (crdt-files--place-password-command place) '("printf" "hunter2"))
+    (crdt-files-connect)
+    (crdt-test--wait "the file" (lambda () (file-exists-p path)))))
+
+(ert-deftest crdt-test-files-org ()
+  "Org finds things in shared files, and can put something there."
+  (require 'org-agenda) (require 'org-refile) (require 'org-capture)
+  (crdt-test--with-files ("* TODO shared\n* Inbox\n* TODO last\n")
+    (crdt-files-connect)
+    (crdt-test--wait "the file" (lambda () (file-exists-p path)))
+    (crdt-test--files-wait path "shared")
+    (let ((buffer (find-file-noselect path))
+          (org-refile-targets '((org-agenda-files :maxlevel . 3)))
+          (org-agenda-window-setup 'current-window)
+          (org-capture-bookmark nil) (org-refile-use-cache nil)
+          (org-bookmark-names-plist nil))
+      (save-window-excursion
+        (org-todo-list)
+        (should (string-search "shared" (buffer-string)))
+        (should (string-search "private" (buffer-string)))
+        ;; changing it from the agenda
+        (goto-char (point-min)) (search-forward "TODO last")
+        (org-agenda-todo "DONE")
+        (kill-buffer))
+      (crdt-test--files-wait path "DONE last")
+      (with-current-buffer (find-file-noselect other)
+        (let ((target (cl-find "Inbox" (org-refile-get-targets) :key #'car :test #'equal)))
+          (should target)
+          (goto-char (point-min))
+          (org-refile nil nil target)))
+      (crdt-test--files-wait path "** TODO private\n")
+      ;; and out of it again
+      (with-current-buffer buffer
+        (goto-char (point-min)) (search-forward "shared")
+        (org-refile nil nil (list "x" other nil nil)))
+      (crdt-test--files-wait path "* Inbox\n")
+      (should-not (string-search "shared" (crdt-test--server-text)))
+      ;; this uses an indirect buffer
+      (dolist (type '(entry item plain))
+        (let ((org-capture-templates
+               `(("x" "x" ,type (file+headline ,path "Inbox") "- captured %?"
+                  :kill-buffer ,(eq type 'item)))))
+          (when (eq type 'entry)
+            (setf (nth 4 (car org-capture-templates)) "* TODO captured %?"))
+          (save-window-excursion
+            (org-capture nil "x")
+            (should (buffer-base-buffer))
+            (insert (format "a%s" type))
+            (crdt-test--settle 0.1)
+            (insert "b")
+            (org-capture-finalize)))
+        (setq buffer (find-file-noselect path))
+        (crdt-test--files-wait path (format "captured a%sb" type)))
+      ;; aborted
+      (let ((org-capture-templates `(("x" "x" entry (file ,path) "* gone %?")))
+            (before (crdt-test--server-text)))
+        (save-window-excursion (org-capture nil "x") (insert "x") (org-capture-kill))
+        (crdt-test--wait "nothing" (lambda () (equal before (crdt-test--server-text)))))
+      ;; edits from both sides of an indirect buffer
+      (with-current-buffer (make-indirect-buffer buffer "indirect" t)
+        (goto-char (point-min)) (insert "* from indirect\n")
+        (org-mode)
+        (insert "* again\n")
+        (with-current-buffer buffer (goto-char (point-max)) (insert "* from base\n"))
+        (kill-buffer))
+      (crdt-test--files-wait path "* from base\n")
+      (should (string-prefix-p "* from indirect\n* again\n" (crdt-test--server-text)))
+      (with-current-buffer buffer (crdt-test--verify-ids)))))
+
 ;;; Phones
 ;; `crdt-test-phone' simulates Syncthing between the server's directory and a
 ;; phone. Everything runs in this Emacs, without a network or timers, so a seed

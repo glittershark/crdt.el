@@ -1536,6 +1536,18 @@ password manager ask for something while the user is busy with something else."
                               (car (crdt-durable--read-forms file)))
              when snapshot collect snapshot)))
 
+(defun crdt-durable--make-offline-session (url server-id)
+  "Return a new session for URL which isn't connected.
+SERVER-ID is nil if we've never been connected to it."
+  (let ((session (crdt--make-session :local-id -1 :local-clock 0
+                                     :local-name crdt-default-name
+                                     :offline-directory crdt-offline-directory
+                                     :urlstr url
+                                     :url (url-generic-parse-url url))))
+    (crdt-durable--make-session-client session server-id)
+    (push session crdt--session-list)
+    session))
+
 ;;;###autoload
 (defun crdt-offline-open (url name)
   "Open the offline copy of buffer NAME from the server at URL.
@@ -1557,13 +1569,7 @@ It's merged once the server can be reached, which we'll keep trying."
                   (user-error "There's no offline copy of %s from %s" name url)))
         (session (crdt-durable--existing-session url)))
     (unless session
-      (setq session (crdt--make-session :local-id -1 :local-clock 0
-                                        :local-name crdt-default-name
-                                        :offline-directory crdt-offline-directory
-                                        :urlstr url
-                                        :url (url-generic-parse-url url)))
-      (crdt-durable--make-session-client session (plist-get copy :server-id))
-      (push session crdt--session-list)
+      (setq session (crdt-durable--make-offline-session url (plist-get copy :server-id)))
       (crdt-durable-reconnect session (called-interactively-p 'any)))
     (let* ((table (crdt--session-buffer-table session))
            (buffer (gethash name table)))
@@ -1610,4 +1616,5 @@ Calling this again reconnects, using the new PASSWORD. Return the session."
 (provide 'crdt-durable)
 (require 'crdt-org-merge)
 (require 'crdt-phone)
+(require 'crdt-files)
 ;;; crdt-durable.el ends here

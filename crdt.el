@@ -593,7 +593,45 @@ variables (e.g. Org does this)."
   (setq crdt--pseudo-cursor-table (make-hash-table))
   (remove-overlays nil nil 'category 'crdt-pseudo-cursor)
   (remove-overlays nil nil 'category 'crdt-pseudo-region)
+  (remove-hook 'after-change-functions #'crdt-durable--schedule-client-save t)
+  (setq crdt--durable nil)
   (crdt-mode -1))
+
+;; Indirect buffers share their text with ours, but not the hooks. Org makes
+;; these, for example for capturing.
+
+(defun crdt--indirect-call (function &rest args)
+  "Call FUNCTION with ARGS in the shared buffer the current one belongs to."
+  (let ((base (buffer-base-buffer)))
+    (when base
+      (with-current-buffer base
+        (when (crdt--shared-buffer-p)
+          (save-restriction
+            (widen)
+            (apply function args)))))))
+
+(defun crdt--indirect-before-change (beg end)
+  (crdt--indirect-call #'crdt--before-change beg end))
+
+(defun crdt--indirect-after-change (beg end length)
+  (crdt--indirect-call
+   (lambda ()
+     (crdt--after-change beg end length)
+     (crdt-durable--schedule-client-save)
+     (crdt-files--schedule))))
+
+(put 'crdt--indirect-before-change 'permanent-local-hook t)
+(put 'crdt--indirect-after-change 'permanent-local-hook t)
+
+(define-advice make-indirect-buffer (:filter-return (buffer) crdt)
+  "Notice changes made in BUFFER if it belongs to a shared one."
+  (let ((base (buffer-base-buffer buffer)))
+    (when (and base (with-current-buffer base (crdt--shared-buffer-p)))
+      (with-current-buffer buffer
+        (crdt--clone-buffer-hook)
+        (add-hook 'before-change-functions #'crdt--indirect-before-change nil t)
+        (add-hook 'after-change-functions #'crdt--indirect-after-change nil t))))
+  buffer)
 
 (defvar crdt-mode-map
   (let ((map (make-sparse-keymap)))
@@ -2153,6 +2191,7 @@ CRDT--PROCESS should be bound to The network process for the client connection."
     (if (gethash buffer-name (crdt--session-buffer-table crdt--session))
         (crdt-durable--buffer-offered buffer-name)
       (puthash buffer-name nil (crdt--session-buffer-table crdt--session))))
+  (crdt-files--offered)
   (crdt--refresh-buffers-maybe))
 
 (define-crdt-message-handler remove (&rest buffer-names)

@@ -4,8 +4,8 @@ This is [[https://code.librehq.com/qhong/crdt.el][crdt.el]] 0.3.9, plus /durable
 offline, and what they did gets merged once they're back. Everything else works
 like upstream. See "Durable sessions" in [[file:HACKING.org]] for the design.
 
-Most of the changes are in =crdt-durable.el=, =crdt-org-merge.el= and =crdt-phone.el=,
-which =crdt.el= loads by itself.
+Most of the changes are in =crdt-durable.el=, =crdt-org-merge.el=, =crdt-phone.el= and
+=crdt-files.el=, which =crdt.el= loads by itself.
 
 ** Server
 
@@ -40,6 +40,29 @@ The password is kept in memory for reconnecting. If there's none, or the server 
 it, the mode line says =needs password=, and nothing more happens until you connect
 again. That looks in =auth-source= (with user =crdt=), then asks for it. This never happens
 in the background, since a password manager may want something from you as well.
+
+** Files
+
+Much of Emacs only knows about files, for example the agenda. This makes shared buffers
+look like files in a directory:
+
+#+begin_src emacs-lisp
+(crdt-files-add "~/shared-notes" "ein://server:6530"
+                :password-command '("pass" "crdt")
+                :startup t)
+(add-to-list 'org-agenda-files "~/shared-notes")
+#+end_src
+
+- Visiting one of the files gets you the shared buffer, or its offline copy. There's no
+  need to connect, or to save.
+- With =:startup=, it connects when Emacs starts. Without that, only once you look at one
+  of the files, which is better if =:password-command= needs you to do something.
+  =crdt-files-connect= tries again if that didn't work. Emacs doesn't wait for the command.
+- The files are only copies. What other programs write there is ignored and overwritten,
+  so they're read-only.
+- Don't put the directory into something that's synchronized between computers.
+- New files have to be added on the server.
+- Local variables in the files are ignored.
 
 ** Org files
 
