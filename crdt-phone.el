@@ -31,24 +31,29 @@
 
 (require 'crdt)
 
-(defcustom crdt-phone-interval 2
+(defcustom crdt-phone-interval 1
   "Seconds between checks for changes made by phones."
   :type 'number
   :group 'crdt)
 
-(defcustom crdt-phone-delay 10
+(defcustom crdt-phone-delay 2
   "Seconds without edits after which phones get a new version of a file.
-If there's a conflict, this also is how long we wait after the phone changed
-something, so that we see everything it did to resolve it."
+What another phone did is passed on immediately, since it's complete already."
   :type 'number
   :group 'crdt)
 
-(defcustom crdt-phone-max-delay 60
+(defcustom crdt-phone-max-delay 10
   "Seconds after which phones get a new version even if there are more edits."
   :type 'number
   :group 'crdt)
 
-(defcustom crdt-phone-max-versions 500
+(defcustom crdt-phone-conflict-delay 10
+  "Seconds to wait after a phone changed something while there's a conflict.
+Resolving it can change several files, and we want to see all of that."
+  :type 'number
+  :group 'crdt)
+
+(defcustom crdt-phone-max-versions 1000
   "How many old versions of a file to keep for merging what a phone does."
   :type 'integer
   :group 'crdt)
@@ -627,12 +632,13 @@ version for TEXT."
 
 (defun crdt-phone--sync (phone file &optional now)
   "Synchronize FILE of PHONE with the current buffer.
-Unless NOW is non-nil, wait until people stop typing before updating it."
+Unless NOW is non-nil, wait until people stop typing before updating it. Return
+non-nil if the phone had something new for the others."
   (crdt-phone--restore file)
   (let ((time (float-time))
         (tick (buffer-chars-modified-tick))
         (stamp (crdt-phone--look file))
-        news)
+        news merged)
     (unless (equal tick (crdt-phone--file-tick file))
       (setf (crdt-phone--file-tick file) tick
             (crdt-phone--file-changed file)
@@ -646,10 +652,13 @@ Unless NOW is non-nil, wait until people stop typing before updating it."
                          (> time (+ (car (crdt-phone--file-changed file))
                                     crdt-phone-max-delay)))))
         (setf (crdt-phone--file-hold file) nil)
-        (when (crdt-phone--write-changes file (crdt-phone--read-changes phone file))
-          (crdt-phone--done file)
-          (setf (crdt-phone--file-tick file) (buffer-chars-modified-tick)
-                (crdt-phone--file-changed file) nil))))))
+        (let ((text (crdt-phone--read-changes phone file)))
+          (setq merged (not (equal tick (buffer-chars-modified-tick))))
+          (when (crdt-phone--write-changes file text)
+            (crdt-phone--done file)
+            (setf (crdt-phone--file-tick file) (buffer-chars-modified-tick)
+                  (crdt-phone--file-changed file) nil)))))
+    merged))
 
 (defun crdt-phone--waiting-p (file stamp time)
   "Whether the user may just be resolving the conflict for FILE.
@@ -659,18 +668,33 @@ That changes more than one file. STAMP is the current state, and TIME is now."
        (progn
          (unless (equal stamp (car (crdt-phone--file-hold file)))
            (setf (crdt-phone--file-hold file) (cons stamp time)))
-         (< time (+ (cdr (crdt-phone--file-hold file)) crdt-phone-delay)))))
+         (< time (+ (cdr (crdt-phone--file-hold file)) crdt-phone-conflict-delay)))))
 
 (defun crdt-phone--sync-all (session &optional now)
   "Synchronize all phones of SESSION. NOW is like in `crdt-phone--sync'."
-  (dolist (phone (crdt-durable--server-phones (crdt--session-durable session)))
+  (let ((phones (crdt-durable--server-phones (crdt--session-durable session))))
     (dolist (buffer (crdt-durable--buffers session))
       (with-current-buffer buffer
-        (condition-case-unless-debug err
-            (crdt-phone--sync phone (crdt-phone--get-file phone) now)
-          (error (message "Can't synchronize %s with phone %s: %s"
-                          crdt--buffer-network-name (crdt-phone-name phone)
-                          (error-message-string err))))))))
+        ;; If there's something new from one, the others get it right away. When
+        ;; that happens in the second round as well, it's soon enough next time.
+        (when (crdt-phone--sync-buffer phones now)
+          (crdt-phone--sync-buffer phones now))))))
+
+(defun crdt-phone--sync-buffer (phones now)
+  "Synchronize the current buffer with PHONES. NOW is like in `crdt-phone--sync'.
+Return non-nil if one of them had something new for the others."
+  (let (news)
+    (dolist (phone phones news)
+      (condition-case-unless-debug err
+          (when (crdt-phone--sync phone (crdt-phone--get-file phone) now)
+            (setq news t)
+            (dolist (other phones)
+              (unless (eq other phone)
+                ;; pretend that it has been waiting for this forever
+                (setf (crdt-phone--file-changed (crdt-phone--get-file other)) (cons 0 0)))))
+        (error (message "Can't synchronize %s with phone %s: %s"
+                        crdt--buffer-network-name (crdt-phone-name phone)
+                        (error-message-string err)))))))
 
 (defun crdt-phone--get-file (phone)
   "Return the `crdt-phone--file' for the current buffer and PHONE."

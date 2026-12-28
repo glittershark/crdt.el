@@ -1121,6 +1121,14 @@ with the variable `answer', where nil means to quit."
       (crdt-test--pull phone side))))
 
 (defvar crdt-test--phone-session nil)
+(defvar crdt-test--phone-names '("phone") "Phones known to the server.")
+
+(defun crdt-test--make-phone (name)
+  (make-directory (crdt-test--file name) t)
+  (make-crdt-test-phone
+   :server (crdt-test--file (concat "for-" name)) :directory (crdt-test--file name)
+   :server-files (make-hash-table :test 'equal)
+   :phone-files (make-hash-table :test 'equal)))
 
 (defun crdt-test--open-phone-server ()
   "Start sharing in this Emacs, or do so again."
@@ -1134,7 +1142,9 @@ with the variable `answer', where nil means to quit."
              (crdt-new-session crdt-test--port nil nil "s" '(crdt-write-access-fcaps)))))
     (crdt-durable-enable-server crdt-test--phone-session (crdt-test--file "state"))
     (prog1 (crdt-durable-share-file (crdt-test--shared-file) crdt-test--phone-session)
-      (crdt-phone-add crdt-test--phone-session "p" (crdt-test--file "for-phone")))))
+      (dolist (name crdt-test--phone-names)
+        (crdt-phone-add crdt-test--phone-session name
+                        (crdt-test--file (concat "for-" name)))))))
 
 (defun crdt-test--close-phone-server ()
   "Lose everything that wasn't written to disk."
@@ -1144,22 +1154,20 @@ with the variable `answer', where nil means to quit."
     (with-current-buffer buffer (set-buffer-modified-p nil) (kill-buffer))))
 
 (cl-defmacro crdt-test--with-phone ((text) &rest body)
-  "Run BODY with a `phone', and a `buffer' which contains the shared TEXT."
+  "Run BODY with `phones', and a `buffer' which contains the shared TEXT.
+`phone' is the first one."
   (declare (indent 1))
   `(let* ((crdt-test--root (make-temp-file "crdt-test-" t))
           (crdt-test--port (crdt-test--free-port))
           (inhibit-message t)
-          (phone (make-crdt-test-phone
-                  :server (crdt-test--file "for-phone") :directory (crdt-test--file "phone")
-                  :server-files (make-hash-table :test 'equal)
-                  :phone-files (make-hash-table :test 'equal)))
+          (phones (mapcar #'crdt-test--make-phone crdt-test--phone-names))
+          (phone (car phones))
           buffer)
      (unwind-protect
          (progn
-           (make-directory (crdt-test--file "phone"))
            (crdt-test--write ,text)
            (setq buffer (crdt-test--open-phone-server))
-           (crdt-test--phone-round phone)
+           (apply #'crdt-test--phone-round phones)
            ,@body)
        (ignore-errors (crdt-test--close-phone-server))
        (delete-directory crdt-test--root t))))
@@ -1172,11 +1180,11 @@ with the variable `answer', where nil means to quit."
                  (error "%s" (apply #'format format args))))))
     (crdt-phone--sync-all crdt-test--phone-session t)))
 
-(defun crdt-test--phone-round (phone)
-  "Synchronize everything until nothing changes."
-  (dotimes (_ 4)
+(defun crdt-test--phone-round (&rest phones)
+  "Synchronize everything with PHONES until nothing changes."
+  (dotimes (_ (* 4 (length phones)))
     (crdt-test--phone-server-sync)
-    (crdt-test--sync-phone phone)))
+    (mapc #'crdt-test--sync-phone phones)))
 
 (defun crdt-test--phone-path (phone &optional name)
   (expand-file-name (or name "shared.org") (crdt-test-phone-directory phone)))
@@ -1315,6 +1323,48 @@ with the variable `answer', where nil means to quit."
       (should (equal (crdt-test--buffer-text buffer) "* a1\n* b1\n"))
       (should (equal (crdt-test--phone-text phone) "* a1\n* b1\n")))))
 
+(ert-deftest crdt-test-phone-pass-on ()
+  "What one phone did gets to the others without waiting, unlike typing."
+  (dolist (order '(nil t))
+    (let ((crdt-test--phone-names '("phone" "phone2")))
+      (crdt-test--with-phone ("* TODO a\n* TODO b\n")
+        (let* ((crdt-phone-delay 1000) (crdt-phone-max-delay 1000)
+               (crdt-phone-conflict-delay 1000)
+               (other (cadr phones)))
+          ;; one of them is after the other in the server's list
+          (when order (cl-rotatef phone other))
+          (crdt-test--buffer-replace buffer "TODO b" "TODO b1")
+          (crdt-phone--sync-all crdt-test--phone-session)
+          (mapc #'crdt-test--sync-phone phones)
+          (should (equal (crdt-test--phone-text phone) "* TODO a\n* TODO b\n"))
+          (crdt-test--put (crdt-test--phone-path phone) "* TODO a1\n* TODO b\n")
+          (crdt-test--sync-phone phone)
+          (crdt-phone--sync-all crdt-test--phone-session)
+          (mapc #'crdt-test--sync-phone phones)
+          (dolist (each phones)
+            (should (equal (crdt-test--phone-text each) "* TODO a1\n* TODO b1\n")))
+          ;; it doesn't make us look too early at how a conflict is resolved
+          (crdt-test--put (crdt-test--phone-path other) "* TODO a1 there\n* TODO b1\n")
+          (crdt-test--scan other 'phone)
+          (crdt-test--buffer-replace buffer "a1" "a1 here")
+          (apply #'crdt-test--phone-round phones)
+          (crdt-phone--sync-all crdt-test--phone-session)
+          (let ((conflict (crdt-test--phone-conflict other)))
+            (should conflict)
+            (should-not (crdt-test--phone-conflict phone))
+            (crdt-test--put (crdt-test--phone-path other) "* TODO a1 there\n* TODO b1\n")
+            (crdt-test--sync-phone other)
+            (crdt-test--put (crdt-test--phone-path phone) "* TODO a1 here\n* TODO b2\n")
+            (crdt-test--sync-phone phone)
+            (crdt-phone--sync-all crdt-test--phone-session)
+            (should (equal (crdt-test--buffer-text buffer) "* TODO a1 here\n* TODO b2\n"))
+            (delete-file conflict)
+            (crdt-test--sync-phone other)
+            (apply #'crdt-test--phone-round phones)
+            (dolist (each phones)
+              (should (equal (crdt-test--phone-text each) "* TODO a1 there\n* TODO b2\n"))
+              (should-not (crdt-test--phone-conflict each)))))))))
+
 (defun crdt-test--track-edit (function text must)
   "Return the result of calling FUNCTION in a buffer with TEXT.
 MUST is a hash table with the words which have to survive. Update that."
@@ -1335,27 +1385,31 @@ MUST is a hash table with the words which have to survive. Update that."
     (unless (or (member word before) (gethash word must)) (puthash word 'added must))))
 
 (ert-deftest crdt-test-phone-random ()
-  "Do random things to the shared file and on the phone. Nothing may get lost."
-  (let ((seed (string-to-number (or (getenv "CRDT_TEST_SEED") "1")))
-        (steps (* 10 (string-to-number (or (getenv "CRDT_TEST_ROUNDS") "8"))))
-        (crdt-test--word 0) (must (make-hash-table :test 'equal)) trace)
+  "Do random things to the shared file and on phones. Nothing may get lost."
+  (let* ((seed (string-to-number (or (getenv "CRDT_TEST_SEED") "1")))
+         (steps (* 10 (string-to-number (or (getenv "CRDT_TEST_ROUNDS") "8"))))
+         (crdt-test--phone-names (if (cl-evenp seed) '("phone" "phone2") '("phone")))
+         (crdt-test--word 0) (must (make-hash-table :test 'equal)) trace)
     (crdt-test--seed seed)
     (crdt-test--with-phone ((crdt-test--random-org-file))
       (cl-flet ((check ()
-                  (crdt-test--phone-round phone)
-                  (let* ((conflict (crdt-test--phone-conflict phone))
+                  (apply #'crdt-test--phone-round phones)
+                  (let* ((conflicts (mapcar #'crdt-test--read
+                                            (delq nil (mapcar #'crdt-test--phone-conflict phones))))
                          (text (crdt-test--buffer-text buffer))
-                         (words (crdt-test--words (concat text (and conflict
-                                                                    (crdt-test--read conflict))))))
-                    (ert-info ((format "%S\nTEXT\n%s\nCONFLICT\n%s" (reverse trace) text
-                                       (and conflict (crdt-test--read conflict))))
-                      (should (equal text (crdt-test--phone-text phone)))
+                         (words (crdt-test--words (apply #'concat text conflicts))))
+                    (ert-info ((format "%S\nTEXT\n%s\nCONFLICTS\n%s" (reverse trace) text
+                                       (string-join conflicts "\n")))
+                      (dolist (phone phones)
+                        (should (equal text (crdt-test--phone-text phone))))
                       (maphash (lambda (word state)
                                  (when (eq state 'added) (should (member word words))))
                                must)))))
         (dotimes (_ steps)
-          (let ((action (random 14)))
-            (push action trace)
+          (let* ((action (random 14))
+                 (index (if (cdr phones) (random (length phones)) 0))
+                 (phone (nth index phones)))
+            (push (if (cdr phones) (cons action index) action) trace)
             (pcase action
               ((or 0 1 2)
                (with-current-buffer buffer

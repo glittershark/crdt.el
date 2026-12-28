@@ -81,7 +81,10 @@ between only the server and that phone. The directory has to be on the same file
 system as =:directory=. Never let Syncthing touch the shared files themselves.
 
 What the phone changes is merged like any other offline edit. Edits get there after
-nobody has typed for =crdt-phone-delay= seconds, or after =crdt-phone-max-delay=.
+nobody has typed for =crdt-phone-delay= seconds, or after =crdt-phone-max-delay=. Edits
+from one phone are passed on to the others immediately. Most of what's left is
+Syncthing waiting for further changes before it sends one, 10 seconds by default. That's
+=fsWatcherDelayS= in the settings of the folder, on the phone as well.
 
 If the phone changed the same thing as somebody else, the shared file keeps their
 version, and nobody but the phone's user has to deal with it: they get a conflict file
