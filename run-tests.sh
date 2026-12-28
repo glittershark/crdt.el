@@ -41,11 +41,12 @@ export -f run_one
 
 echo "Running $seeds seeds starting from $first, $jobs at a time"
 if {
-  sed -n 's/^(ert-deftest \([^ ]*\).*/0 \1/p' crdt-durable-test.el | grep -vE 'crdt-test(-org)?-random(-network)?$|^$'
+  sed -n 's/^(ert-deftest \([^ ]*\).*/0 \1/p' crdt-durable-test.el | grep -vE 'crdt-test(-org|-phone)?-random(-network)?$|^$'
   for ((seed = first; seed < first + seeds; seed++)); do
     echo "$seed crdt-test-random"
     echo "$seed crdt-test-org-random"
     echo "$seed crdt-test-org-random-network"
+    echo "$seed crdt-test-phone-random"
   done
 } | xargs -P "$jobs" -L 1 bash -c 'run_one "$@"' run_one; then
   echo "All tests passed"

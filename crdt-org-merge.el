@@ -330,7 +330,8 @@ Return nil if they changed the same words in different ways."
 
 (defun crdt-org-merge--text (base mine theirs conflict)
   "Merge strings MINE and THEIRS, both based on BASE, line by line.
-Call CONFLICT with their and my version of whatever can't be merged."
+Call CONFLICT with nil, and their and my version of whatever can't be merged. It
+returns the one to use."
   (cl-flet ((split (text) (crdt-durable--split text ".*\n\\|.+")))
     (mapconcat
      (pcase-lambda (`(,kind ,base ,mine ,theirs))
@@ -345,8 +346,7 @@ Call CONFLICT with their and my version of whatever can't be merged."
                ((equal mine "") theirs)
                ((equal theirs "") mine)
                ((crdt-org-merge--words base mine theirs))
-               (t (funcall conflict theirs mine)
-                  theirs))))
+               (t (funcall conflict nil theirs mine)))))
      (crdt-org-merge--diff3 (split base) (split mine) (split theirs))
      "")))
 
@@ -385,7 +385,7 @@ If both are, and also differ from each other, return what RESOLVE does."
                       (plist-get b key) mine theirs
                       (lambda ()
                         (or (and resolve (funcall resolve mine theirs))
-                            (progn (funcall conflict name theirs mine) theirs)))))))
+                            (funcall conflict name theirs mine)))))))
          (let ((todo (field :todo "TODO state"
                             (lambda (mine theirs)
                               (car (or (member theirs (cdr keywords))
@@ -445,7 +445,7 @@ Call RESOLVE with a key and both values if they changed in different ways."
                            ((not theirs) mine)
                            ((equal key "CLOSED")
                             (if (crdt-org-merge--timestamp< mine theirs) mine theirs))
-                           (t (funcall conflict key theirs mine) theirs))))))
+                           (t (funcall conflict key theirs mine)))))))
              (if planning
                  (concat indentation
                          (mapconcat (lambda (item) (concat (car item) ": " (cdr item)))
@@ -464,7 +464,7 @@ Call RESOLVE with a key and both values if they changed in different ways."
                            ((not theirs) mine)
                            ((string-equal-ignore-case key "LAST_REPEAT")
                             (if (crdt-org-merge--timestamp< mine theirs) theirs mine))
-                           (t (funcall conflict key theirs mine) theirs))))))
+                           (t (funcall conflict key theirs mine)))))))
              (if properties
                  (concat indentation ":PROPERTIES:\n"
                          (mapconcat (lambda (item)
@@ -475,7 +475,7 @@ Call RESOLVE with a key and both values if they changed in different ways."
                          indentation ":END:\n")
                ""))))
         (crdt-org-merge--text (plist-get b :body) (plist-get m :body) (plist-get o :body)
-                              (lambda (theirs mine) (funcall conflict nil theirs mine))))))))
+                              conflict))))))
 
 ;;; Merging the structure
 
@@ -626,10 +626,13 @@ The arguments are hash tables mapping keys to nodes."
 
 ;;; Entry point
 
-(defun crdt-org-merge (base mine theirs)
+(defun crdt-org-merge (base mine theirs &optional prefer)
   "Merge MINE and THEIRS, two versions of the Org file BASE. All are strings.
 If they have CRDT IDs, use them to recognize headings which were changed.
-Return (TEXT . NUMBER-OF-CONFLICTS)."
+Return (TEXT . NUMBER-OF-CONFLICTS).
+
+For conflicts, TEXT contains their version, and mine is described at the end. If
+PREFER is `mine' or `theirs', only use that version instead."
   (cond
    ((or (string= mine base) (string= mine theirs)) (cons (substring-no-properties theirs) 0))
    ((string= theirs base) (cons (substring-no-properties mine) 0))
@@ -662,7 +665,8 @@ Return (TEXT . NUMBER-OF-CONFLICTS)."
                            (if (not (and m o))
                                (crdt-org-merge--format-node (or m o))
                              (cl-flet ((conflict (field theirs mine)
-                                         (push (list field theirs mine) fields)))
+                                         (push (list field theirs mine) fields)
+                                         (if (eq prefer 'mine) mine theirs)))
                                (prog1
                                    (crdt-org-merge--format-node
                                     (crdt-org-merge--make-node
@@ -695,7 +699,8 @@ Return (TEXT . NUMBER-OF-CONFLICTS)."
                        (crdt-org-merge--order base mine theirs
                                               (lambda (key) (gethash key kept)))
                        "")))
-                (cons (concat text (crdt-org-merge--format-conflicts (reverse conflicts)))
+                (cons (concat text (unless prefer
+                                     (crdt-org-merge--format-conflicts (reverse conflicts))))
                       (length conflicts)))))
         (mapc #'kill-buffer buffers))))))
 

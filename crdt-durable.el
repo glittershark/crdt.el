@@ -76,7 +76,8 @@ by character, which may not make sense if the same text was changed twice."
   :group 'crdt)
 
 (cl-defstruct (crdt-durable--server (:constructor crdt-durable--make-server))
-  id directory timer)
+  id directory timer
+  phones phone-timer)              ; see crdt-phone.el
 
 (cl-defstruct (crdt-durable--client (:constructor crdt-durable--make-client))
   server-id
@@ -501,32 +502,37 @@ Everything is found by ID, so other changes made since don't matter."
        (or (derived-mode-p 'org-mode)
            (string-suffix-p ".org" crdt--buffer-network-name))))
 
-(defun crdt-durable--improve-merge (base mine theirs)
-  "Replace the current buffer's text by the best way to merge MINE and THEIRS.
-Both are versions of BASE. All of them are strings with CRDT IDs. The buffer
-should already contain the changes of both."
+(defun crdt-durable--better-merge (base mine theirs &optional prefer)
+  "Return (TEXT . NUMBER-OF-CONFLICTS) for the best way to merge MINE and THEIRS.
+Both are versions of BASE. All of them are strings with CRDT IDs. Return nil if
+combining all edits is good enough. PREFER is passed to `crdt-org-merge'."
   (when (and (crdt-durable--org-p) crdt--site-id
              ;; otherwise, only one side changed anything
              (not (string= base theirs)) (not (string= base mine)))
-    (pcase-let ((`(,text . ,conflicts)
-                 (condition-case err (crdt-org-merge base mine theirs)
-                   (error (display-warning
-                           'crdt (format "Can't merge %s by headings: %s"
-                                         (buffer-name) (error-message-string err))
-                           :error)
-                          '(nil . 0)))))
-      (when text
-        (save-restriction
-          (widen)
-          (crdt--without-pending-input
-            (unless (string= text (buffer-substring-no-properties (point-min) (point-max)))
-              (pcase-dolist (`(,message ,deleted)
-                             (crdt-durable--import-messages (crdt-durable--dump) text))
-                (save-excursion
-                  (crdt-durable--apply message (crdt--session-local-id crdt--session)))
-                (crdt-durable--record-edit message deleted))))))
-      (when (> conflicts 0)
-        (message "%d conflicts in %s, see the CONFLICT headings" conflicts (buffer-name))))))
+    (condition-case err (crdt-org-merge base mine theirs prefer)
+      (error (display-warning
+              'crdt (format "Can't merge %s by headings: %s"
+                            (buffer-name) (error-message-string err))
+              :error)
+             nil))))
+
+(defun crdt-durable--improve-merge (base mine theirs)
+  "Replace the current buffer's text by the best way to merge MINE and THEIRS.
+The arguments are like in `crdt-durable--better-merge'. The buffer should already
+contain the changes of both."
+  (pcase (crdt-durable--better-merge base mine theirs)
+    (`(,text . ,conflicts)
+     (save-restriction
+       (widen)
+       (crdt--without-pending-input
+         (unless (string= text (buffer-substring-no-properties (point-min) (point-max)))
+           (pcase-dolist (`(,message ,deleted)
+                          (crdt-durable--import-messages (crdt-durable--dump) text))
+             (save-excursion
+               (crdt-durable--apply message (crdt--session-local-id crdt--session)))
+             (crdt-durable--record-edit message deleted)))))
+     (when (> conflicts 0)
+       (message "%d conflicts in %s, see the CONFLICT headings" conflicts (buffer-name))))))
 
 ;;; Both sides
 
@@ -619,7 +625,8 @@ DELETED is the deleted text. It's either a string with CRDT IDs, or the result o
   (let ((durable (crdt--session-durable session)))
     (setf (crdt--session-durable session) nil)
     (dolist (timer (cond ((crdt-durable--server-p durable)
-                          (list (crdt-durable--server-timer durable)))
+                          (list (crdt-durable--server-timer durable)
+                                (crdt-durable--server-phone-timer durable)))
                          ((crdt-durable--client-p durable)
                           (list (crdt-durable--client-ping-timer durable)
                                 (crdt-durable--client-reconnect-timer durable)))))
@@ -759,7 +766,8 @@ in SESSION and stay the same across restarts."
   "Apply a journal entry made of DEVICE, SEQ and MESSAGE."
   (if (eq (car message) 'site)
       (crdt-durable--set-site device (cadr message))
-    (with-demoted-errors "CRDT: %S" (crdt-durable--apply message))
+    (dolist (message (if (eq (car message) 'batch) (cdr message) (list message)))
+      (with-demoted-errors "CRDT: %S" (crdt-durable--apply message)))
     (when device
       (setf (cddr (assoc device (crdt-durable--state-devices crdt--durable))) seq))))
 
@@ -981,17 +989,24 @@ would merge with the same version, and get in each other's way."
 (define-crdt-message-handler pong ())
 
 ;;;###autoload
-(cl-defun crdt-durable-serve (files &key (port 6530) directory password (name "Server"))
+(cl-defun crdt-durable-serve (files &key (port 6530) directory password (name "Server") phones)
   "Share FILES on PORT from a headless Emacs, and never return.
 Keep the state needed for merging offline edits in DIRECTORY. Clients have to
-know PASSWORD, unless it's nil. NAME is the name displayed to them."
+know PASSWORD, unless it's nil. NAME is the name displayed to them.
+
+PHONES is a list of (NAME . DIRECTORY). Each directory gets a copy of FILES, for
+Syncthing to share with a single phone. See `crdt-phone-add'."
   (setq crdt--headless t)
   (let ((session (crdt-new-session port nil password name '(crdt-write-access-fcaps))))
     (crdt-durable-enable-server session directory)
     (dolist (file files)
       (crdt-durable-share-file file session))
+    (pcase-dolist (`(,name . ,directory) phones)
+      (crdt-phone-add session name directory))
     (message "Sharing %d files on port %d" (length files) port)
-    (while t (accept-process-output nil 3600))))
+    ;; During a longer wait, Emacs may run timers many seconds too late if there
+    ;; are several of them
+    (while t (accept-process-output nil 0.5))))
 
 ;;; Client
 
@@ -1594,4 +1609,5 @@ Calling this again reconnects, using the new PASSWORD. Return the session."
 
 (provide 'crdt-durable)
 (require 'crdt-org-merge)
+(require 'crdt-phone)
 ;;; crdt-durable.el ends here

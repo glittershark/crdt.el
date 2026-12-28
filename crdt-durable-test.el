@@ -1012,6 +1012,396 @@ with the variable `answer', where nil means to quit."
                           (should (member word (crdt-test--words result)))))
                     (crdt-test--check-words base result versions)))))))))))
 
+;;; Phones
+;; `crdt-test-phone' simulates Syncthing between the server's directory and a
+;; phone. Everything runs in this Emacs, without a network or timers, so a seed
+;; always does the same.
+
+(cl-defstruct crdt-test-phone
+  server directory                      ; the server's and the phone's directory
+  server-files phone-files              ; what Syncthing knows about each side
+  (clock 0))
+
+(cl-defstruct crdt-test-synced text (server 0) (phone 0) time by)
+
+(defun crdt-test--read (path)
+  (crdt-durable--read-file path))
+
+(defun crdt-test--put (path text)
+  (let ((coding-system-for-write 'utf-8-unix) (temp (crdt-test--file "temp")))
+    (write-region text nil temp nil 'silent)
+    (rename-file temp path t)))
+
+(defun crdt-test--side (phone side)
+  "Return the directory of SIDE of PHONE, and what Syncthing knows about it."
+  (if (eq side 'server)
+      (cons (crdt-test-phone-server phone) (crdt-test-phone-server-files phone))
+    (cons (crdt-test-phone-directory phone) (crdt-test-phone-phone-files phone))))
+
+(defun crdt-test--scan (phone side)
+  "Let Syncthing notice what changed on SIDE."
+  (pcase-let ((`(,directory . ,known) (crdt-test--side phone side)))
+    (dolist (name (delete-dups (append (hash-table-keys known)
+                                       (directory-files directory nil "\\`[^.]"))))
+      (let ((text (crdt-test--read (expand-file-name name directory)))
+            (file (gethash name known)) (path (expand-file-name name directory)))
+        (unless (and (equal text (and file (crdt-test-synced-text file)))
+                     ;; it also notices if the same thing was written again
+                     (or (not text) (crdt-test--time path)))
+          (setq file (if file (copy-crdt-test-synced file) (make-crdt-test-synced)))
+          (setf (crdt-test-synced-text file) text
+                (crdt-test-synced-by file) side
+                (crdt-test-synced-time file)
+                (or (and text (crdt-test--time path))
+                    (cl-incf (crdt-test-phone-clock phone))))
+          (if (eq side 'server)
+              (cl-incf (crdt-test-synced-server file))
+            (cl-incf (crdt-test-synced-phone file)))
+          (puthash name file known)
+          (when text (crdt-test--set-time path (crdt-test-synced-time file))))))))
+
+(defun crdt-test--set-time (path time)
+  "Syncthing keeps the time of files. Use our own clock for that."
+  (set-file-times path time))
+
+(defun crdt-test--time (path)
+  "Return the time of PATH if that's from our clock, not the real one."
+  (let ((time (floor (float-time (file-attribute-modification-time (file-attributes path))))))
+    (and (< time 1000000000) time)))
+
+(defun crdt-test--pull (phone side)
+  "Let Syncthing on SIDE get what it knows about the other side."
+  (pcase-let ((`(,directory . ,known) (crdt-test--side phone side))
+              (`(,_ . ,other) (crdt-test--side phone (if (eq side 'server) 'phone 'server))))
+    (dolist (name (hash-table-keys other))
+      (let* ((new (gethash name other))
+             (old (or (gethash name known) (make-crdt-test-synced :time 0)))
+             (path (expand-file-name name directory))
+             (has-news (or (> (crdt-test-synced-server new) (crdt-test-synced-server old))
+                           (> (crdt-test-synced-phone new) (crdt-test-synced-phone old))))
+             (concurrent (and has-news
+                              (or (< (crdt-test-synced-server new) (crdt-test-synced-server old))
+                                  (< (crdt-test-synced-phone new) (crdt-test-synced-phone old)))))
+             (wins (or (not concurrent)
+                       (cond ((not (crdt-test-synced-text new)) nil)
+                             ((not (crdt-test-synced-text old)) t)
+                             (t (> (crdt-test-synced-time new) (crdt-test-synced-time old)))))))
+        (when (and has-news wins
+                   ;; otherwise, it has to be scanned first
+                   (equal (crdt-test--read path) (crdt-test-synced-text old))
+                   (or (not (crdt-test-synced-text old)) (crdt-test--time path)))
+          (setq new (copy-crdt-test-synced new))
+          (when concurrent
+            (setf (crdt-test-synced-server new) (max (crdt-test-synced-server new)
+                                                     (crdt-test-synced-server old))
+                  (crdt-test-synced-phone new) (max (crdt-test-synced-phone new)
+                                                    (crdt-test-synced-phone old)))
+            (when (and (crdt-test-synced-text old)
+                       (not (equal (crdt-test-synced-text old) (crdt-test-synced-text new)))
+                       (not (string-search ".sync-conflict-" name)))
+              (rename-file path (expand-file-name
+                                 (format "%s.sync-conflict-20260101-%06d-%s.org"
+                                         (file-name-sans-extension name)
+                                         (cl-incf (crdt-test-phone-clock phone))
+                                         (if (eq (crdt-test-synced-by old) 'server)
+                                             "SERVER0" "PHONE00"))
+                                 directory))))
+          (if (crdt-test-synced-text new)
+              (progn (crdt-test--put path (crdt-test-synced-text new))
+                     (crdt-test--set-time path (crdt-test-synced-time new)))
+            (when (file-exists-p path) (delete-file path)))
+          (puthash name new known))))))
+
+(defun crdt-test--sync-phone (phone)
+  "Let Syncthing do everything there is to do."
+  (dotimes (_ 3)
+    (dolist (side '(server phone))
+      (crdt-test--scan phone 'server)
+      (crdt-test--scan phone 'phone)
+      (crdt-test--pull phone side))))
+
+(defvar crdt-test--phone-session nil)
+
+(defun crdt-test--open-phone-server ()
+  "Start sharing in this Emacs, or do so again."
+  (let ((crdt-phone-interval 1000))
+    (setq crdt-test--phone-session
+          (condition-case nil
+              (crdt-new-session crdt-test--port nil nil "s" '(crdt-write-access-fcaps))
+            ;; another test took the port
+            (file-error
+             (setq crdt-test--port (crdt-test--free-port))
+             (crdt-new-session crdt-test--port nil nil "s" '(crdt-write-access-fcaps)))))
+    (crdt-durable-enable-server crdt-test--phone-session (crdt-test--file "state"))
+    (prog1 (crdt-durable-share-file (crdt-test--shared-file) crdt-test--phone-session)
+      (crdt-phone-add crdt-test--phone-session "p" (crdt-test--file "for-phone")))))
+
+(defun crdt-test--close-phone-server ()
+  "Lose everything that wasn't written to disk."
+  (dolist (buffer (crdt-durable--buffers crdt-test--phone-session))
+    (cl-letf (((symbol-function 'crdt-durable--save) #'ignore))
+      (crdt--stop-session crdt-test--phone-session))
+    (with-current-buffer buffer (set-buffer-modified-p nil) (kill-buffer))))
+
+(cl-defmacro crdt-test--with-phone ((text) &rest body)
+  "Run BODY with a `phone', and a `buffer' which contains the shared TEXT."
+  (declare (indent 1))
+  `(let* ((crdt-test--root (make-temp-file "crdt-test-" t))
+          (crdt-test--port (crdt-test--free-port))
+          (inhibit-message t)
+          (phone (make-crdt-test-phone
+                  :server (crdt-test--file "for-phone") :directory (crdt-test--file "phone")
+                  :server-files (make-hash-table :test 'equal)
+                  :phone-files (make-hash-table :test 'equal)))
+          buffer)
+     (unwind-protect
+         (progn
+           (make-directory (crdt-test--file "phone"))
+           (crdt-test--write ,text)
+           (setq buffer (crdt-test--open-phone-server))
+           (crdt-test--phone-round phone)
+           ,@body)
+       (ignore-errors (crdt-test--close-phone-server))
+       (delete-directory crdt-test--root t))))
+
+(defun crdt-test--phone-server-sync ()
+  "Let the server do its part."
+  (cl-letf (((symbol-function 'message)
+             (lambda (format &rest args)
+               (when (and format (string-prefix-p "Can't" format))
+                 (error "%s" (apply #'format format args))))))
+    (crdt-phone--sync-all crdt-test--phone-session t)))
+
+(defun crdt-test--phone-round (phone)
+  "Synchronize everything until nothing changes."
+  (dotimes (_ 4)
+    (crdt-test--phone-server-sync)
+    (crdt-test--sync-phone phone)))
+
+(defun crdt-test--phone-path (phone &optional name)
+  (expand-file-name (or name "shared.org") (crdt-test-phone-directory phone)))
+
+(defun crdt-test--phone-text (phone)
+  (crdt-test--read (crdt-test--phone-path phone)))
+
+(defun crdt-test--phone-conflict (phone)
+  "Return the path of the conflict file the user sees, if any."
+  (let ((files (directory-files (crdt-test-phone-directory phone) t "sync-conflict")))
+    (should (<= (length files) 1))
+    (when files (should (string-search "-MERGE00.org" (car files))))
+    (car files)))
+
+(defun crdt-test--buffer-replace (buffer from to)
+  (with-current-buffer buffer
+    (goto-char (point-min))
+    (search-forward from)
+    (replace-match to t t)))
+
+(defun crdt-test--buffer-text (buffer)
+  (with-current-buffer buffer
+    (buffer-substring-no-properties (point-min) (point-max))))
+
+(ert-deftest crdt-test-phone-simple ()
+  "Edits go both ways, and are merged if both changed something."
+  (crdt-test--with-phone ("* TODO a\n* TODO b\n* TODO c\n")
+    (should (equal (crdt-test--phone-text phone) "* TODO a\n* TODO b\n* TODO c\n"))
+    (crdt-test--put (crdt-test--phone-path phone) "* DONE a\n* TODO b\n* TODO c\n")
+    (crdt-test--phone-round phone)
+    (should (equal (crdt-test--buffer-text buffer) "* DONE a\n* TODO b\n* TODO c\n"))
+    ;; both, while the phone is offline
+    (dolist (server-first '(t nil))
+      (let ((edit (lambda () (crdt-test--buffer-replace buffer "TODO b" "TODO b!")
+                    (crdt-test--phone-server-sync) (crdt-test--scan phone 'server))))
+        (when server-first (funcall edit))
+        (crdt-test--put (crdt-test--phone-path phone)
+                        (string-replace "* TODO c" "* TODO c?" (crdt-test--phone-text phone)))
+        (crdt-test--scan phone 'phone)
+        (unless server-first (funcall edit)))
+      (crdt-test--phone-round phone)
+      (should-not (crdt-test--phone-conflict phone)))
+    (should (equal (crdt-test--buffer-text buffer) "* DONE a\n* TODO b!!\n* TODO c??\n"))
+    (should (equal (crdt-test--phone-text phone) "* DONE a\n* TODO b!!\n* TODO c??\n"))
+    ;; undoing exactly what was added isn't mistaken for an old version
+    (crdt-test--buffer-replace buffer "* TODO c??\n" "* TODO c??\n* TODO d\n")
+    (crdt-test--phone-round phone)
+    (crdt-test--put (crdt-test--phone-path phone) "* DONE a\n* TODO b!!\n* TODO c??\n")
+    (crdt-test--phone-round phone)
+    (should (equal (crdt-test--buffer-text buffer) "* DONE a\n* TODO b!!\n* TODO c??\n"))
+    ;; the phone can't delete the whole file
+    (delete-file (crdt-test--phone-path phone))
+    (crdt-test--phone-round phone)
+    (should (equal (crdt-test--phone-text phone) "* DONE a\n* TODO b!!\n* TODO c??\n"))))
+
+(ert-deftest crdt-test-phone-conflict ()
+  "The user can decide about conflicts on the phone."
+  (dolist (choice '(current copy both copy-first))
+    (dolist (phone-last '(t nil))
+      (crdt-test--with-phone ("* TODO call mom\n* TODO other\n")
+        (let ((edits (list (lambda ()
+                             (crdt-test--buffer-replace buffer "mom" "mom on friday")
+                             (crdt-test--phone-server-sync)
+                             (crdt-test--scan phone 'server))
+                           (lambda ()
+                             (crdt-test--put (crdt-test--phone-path phone)
+                                             "* TODO call mom on saturday\n* TODO other\n")
+                             (crdt-test--scan phone 'phone)))))
+          (mapc #'funcall (if phone-last edits (reverse edits))))
+        (crdt-test--phone-round phone)
+        ;; nobody else has to deal with it
+        (should (equal (crdt-test--buffer-text buffer)
+                       "* TODO call mom on friday\n* TODO other\n"))
+        (should (equal (crdt-test--phone-text phone)
+                       "* TODO call mom on friday\n* TODO other\n"))
+        (should (equal (crdt-test--read (crdt-test--phone-conflict phone))
+                       "* TODO call mom on saturday\n* TODO other\n"))
+        ;; it's kept up to date, also by a server which was restarted
+        (crdt-test--close-phone-server)
+        (setq buffer (crdt-test--open-phone-server))
+        (crdt-test--buffer-replace buffer "other" "another")
+        (crdt-test--phone-round phone)
+        (should (equal (crdt-test--read (crdt-test--phone-conflict phone))
+                       "* TODO call mom on saturday\n* TODO another\n"))
+        (let ((copy (crdt-test--phone-conflict phone))
+              (friday "* TODO call mom on friday\n")
+              (saturday "* TODO call mom on saturday\n")
+              (rest "* TODO another\n"))
+          (pcase choice
+            ('copy (crdt-test--put (crdt-test--phone-path phone) (concat saturday rest)))
+            ('copy-first
+             ;; the conflict file is still there when the server sees the change
+             (crdt-test--put (crdt-test--phone-path phone) (concat saturday rest))
+             (crdt-test--sync-phone phone)
+             (crdt-test--phone-server-sync))
+            ('both (crdt-test--put (crdt-test--phone-path phone)
+                                   (concat friday saturday rest))))
+          (delete-file copy)
+          (crdt-test--phone-round phone)
+          (should (equal (crdt-test--buffer-text buffer)
+                         (pcase choice
+                           ('current (concat friday rest))
+                           ('both (concat friday saturday rest))
+                           (_ (concat saturday rest)))))
+          (should (equal (crdt-test--phone-text phone) (crdt-test--buffer-text buffer)))
+          (should-not (crdt-test--phone-conflict phone)))))))
+
+(ert-deftest crdt-test-phone-unknown-copy ()
+  "If there's a file we know nothing about, ask instead of overwriting anything."
+  (crdt-test--with-phone ("* a\n* b\n")
+    (crdt-test--close-phone-server)
+    ;; the server loses its history
+    (delete-directory (crdt-test--file "state") t)
+    (crdt-test--put (crdt-test--phone-path phone) "* a\n* c\n")
+    (crdt-test--sync-phone phone)
+    (setq buffer (crdt-test--open-phone-server))
+    (crdt-test--phone-round phone)
+    (should (equal (crdt-test--buffer-text buffer) "* a\n* b\n"))
+    (should (equal (crdt-test--read (crdt-test--phone-conflict phone)) "* a\n* c\n"))))
+
+(ert-deftest crdt-test-phone-race ()
+  "Syncthing can replace the file at the worst moment."
+  (crdt-test--with-phone ("* a\n* b\n")
+    (let ((write (symbol-function 'crdt-phone--write)) done)
+      (crdt-test--buffer-replace buffer "* a" "* a1")
+      (cl-letf (((symbol-function 'crdt-phone--write)
+                 (lambda (&rest args)
+                   (prog1 (apply write args)
+                     (unless done
+                       (setq done t)
+                       (crdt-test--put (crdt-test--phone-path phone) "* a\n* b1\n")
+                       (crdt-test--sync-phone phone))))))
+        (crdt-test--phone-server-sync))
+      (should done)
+      (crdt-test--phone-round phone)
+      (should (equal (crdt-test--buffer-text buffer) "* a1\n* b1\n"))
+      (should (equal (crdt-test--phone-text phone) "* a1\n* b1\n")))))
+
+(defun crdt-test--track-edit (function text must)
+  "Return the result of calling FUNCTION in a buffer with TEXT.
+MUST is a hash table with the words which have to survive. Update that."
+  (with-temp-buffer
+    (insert text)
+    (let ((before (crdt-test--words text)) after)
+      (funcall function)
+      (setq after (crdt-test--words (buffer-string)))
+      (crdt-test--track-words before after must)
+      (buffer-string))))
+
+(defun crdt-test--track-words (before after must)
+  (dolist (word before)
+    ;; notes about conflicts can repeat words
+    (when (< (cl-count word after :test #'equal) (cl-count word before :test #'equal))
+      (puthash word 'deleted must)))
+  (dolist (word after)
+    (unless (or (member word before) (gethash word must)) (puthash word 'added must))))
+
+(ert-deftest crdt-test-phone-random ()
+  "Do random things to the shared file and on the phone. Nothing may get lost."
+  (let ((seed (string-to-number (or (getenv "CRDT_TEST_SEED") "1")))
+        (steps (* 10 (string-to-number (or (getenv "CRDT_TEST_ROUNDS") "8"))))
+        (crdt-test--word 0) (must (make-hash-table :test 'equal)) trace)
+    (crdt-test--seed seed)
+    (crdt-test--with-phone ((crdt-test--random-org-file))
+      (cl-flet ((check ()
+                  (crdt-test--phone-round phone)
+                  (let* ((conflict (crdt-test--phone-conflict phone))
+                         (text (crdt-test--buffer-text buffer))
+                         (words (crdt-test--words (concat text (and conflict
+                                                                    (crdt-test--read conflict))))))
+                    (ert-info ((format "%S\nTEXT\n%s\nCONFLICT\n%s" (reverse trace) text
+                                       (and conflict (crdt-test--read conflict))))
+                      (should (equal text (crdt-test--phone-text phone)))
+                      (maphash (lambda (word state)
+                                 (when (eq state 'added) (should (member word words))))
+                               must)))))
+        (dotimes (_ steps)
+          (let ((action (random 14)))
+            (push action trace)
+            (pcase action
+              ((or 0 1 2)
+               (with-current-buffer buffer
+                 (let ((before (crdt-test--words (buffer-string))))
+                   (crdt-test--random-org-edit)
+                   (crdt-test--track-words before (crdt-test--words (buffer-string)) must))))
+              ((or 3 4 5)
+               (let ((text (crdt-test--phone-text phone)))
+                 (when text
+                   (crdt-test--put (crdt-test--phone-path phone)
+                                   (crdt-test--track-edit #'crdt-test--random-org-edit
+                                                          text must)))))
+              ((or 6 7) (crdt-test--phone-server-sync))
+              (8 (crdt-test--scan phone 'server))
+              (9 (crdt-test--scan phone 'phone))
+              (10 (crdt-test--pull phone 'server))
+              (11 (crdt-test--pull phone 'phone))
+              (12
+               ;; crash, sometimes in the middle of something
+               (when (= 0 (random 2))
+                 (let ((count (random 12)))
+                   (catch 'crash
+                     (let ((die (lambda (&rest _) (when (< (cl-decf count) 0) (throw 'crash nil)))))
+                       (unwind-protect
+                           (progn
+                             (dolist (function '(rename-file crdt-durable--append delete-file))
+                               (advice-add function :before die '((name . die))))
+                             (crdt-test--phone-server-sync))
+                         (dolist (function '(rename-file crdt-durable--append delete-file))
+                           (advice-remove function 'die)))))))
+               (crdt-test--close-phone-server)
+               (setq buffer (crdt-test--open-phone-server)))
+              (13
+               (check)
+               (let ((conflict (crdt-test--phone-conflict phone)))
+                 (when conflict
+                   (let ((text (crdt-test--phone-text phone)) (other (crdt-test--read conflict)))
+                     (delete-file conflict)
+                     (if (= 0 (random 2))
+                         (crdt-test--track-words (crdt-test--words other)
+                                                 (crdt-test--words text) must)
+                       (crdt-test--track-words (crdt-test--words text)
+                                               (crdt-test--words other) must)
+                       (crdt-test--put (crdt-test--phone-path phone) other)))))))))
+        (check)))))
+
 ;;; Random test
 ;; Every character ever inserted is different, so we can tell exactly which ones
 ;; must be in the result: all that were inserted, except for those deleted by

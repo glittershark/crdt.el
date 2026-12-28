@@ -415,6 +415,30 @@ Two clients doing this at once would both clean up the same text, and then have 
 of their changes combined. So clients with pending edits have to take turns: the
 server doesn't reply to =attach= until the previous one is done, or took too long.
 
+** Phones
+
+A phone (=crdt-phone.el=) is a device like any other, except that its edits are made by
+the server, by comparing the file to an older version. The hard part is finding out
+which version that is. Here's what we know about Syncthing:
+
+- It only replaces our file without making a conflict file if the phone had seen
+  our last version.
+- If there's a conflict file, the phone hadn't seen the last version. One side lost, and
+  the conflict file has its text. It's created before the other file is replaced.
+- Once a text from the phone is in the file itself, all older versions are gone from
+  the phone as well, so later edits aren't based on them.
+- Conflict files can arrive after newer edits, but the modification times are kept, and
+  those of the phone's edits all come from the same clock.
+
+So we keep all versions with their IDs, rule out those which are impossible, and take the
+one which shares the most lines with the phone's text. A line that's missing proves
+nothing. When there's a tie, take the oldest: too old a version causes needless conflicts,
+but too new a version makes it look like the phone deleted what it never had.
+
+The state is saved so that crashing at any point is fine: first the version made by the
+phone and the conflict it will cause, then the edits (as a single journal entry), then
+everything else. The former is ignored if the edits aren't in the journal.
+
 ** Don't block
 
 =process-contact= and =process-send-string= wait for sockets which are still connecting,

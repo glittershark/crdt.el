@@ -4,8 +4,8 @@ This is [[https://code.librehq.com/qhong/crdt.el][crdt.el]] 0.3.9, plus /durable
 offline, and what they did gets merged once they're back. Everything else works
 like upstream. See "Durable sessions" in [[file:HACKING.org]] for the design.
 
-Most of the changes are in =crdt-durable.el= and =crdt-org-merge.el=, which =crdt.el=
-loads by itself.
+Most of the changes are in =crdt-durable.el=, =crdt-org-merge.el= and =crdt-phone.el=,
+which =crdt.el= loads by itself.
 
 ** Server
 
@@ -68,6 +68,33 @@ part of the title.
 
 Set =crdt-durable-org-merge= to nil to disable all of this.
 
+** Phones
+
+The server can also share the files with phones, using Syncthing:
+
+#+begin_src emacs-lisp
+(crdt-durable-serve files ... :phones '(("my-phone" . "/var/lib/crdt/phones/my-phone")))
+#+end_src
+
+Each phone needs a directory of its own, and a Syncthing folder which is shared
+between only the server and that phone. The directory has to be on the same file
+system as =:directory=. Never let Syncthing touch the shared files themselves.
+
+What the phone changes is merged like any other offline edit. Edits get there after
+nobody has typed for =crdt-phone-delay= seconds, or after =crdt-phone-max-delay=.
+
+If the phone changed the same thing as somebody else, the shared file keeps their
+version, and nobody but the phone's user has to deal with it: they get a conflict file
+like the ones Syncthing makes, which only differs from the current version in what's in
+conflict, and is kept up to date. Apps like Bloom can show it. Edit the file as needed
+(or not at all), then delete the conflict file.
+
+- Deleting a whole file on the phone doesn't do anything, it comes back.
+- If both sides changed the file at the same time, the server has to guess what the phone
+  had before. When in doubt, it assumes that the phone hadn't seen something. So something
+  deleted on the phone may come back, or going back to an old state may be ignored. It
+  shouldn't lose text.
+
 ** Limitations
 
 - While everybody is online, edits are combined as they arrive, character by
@@ -92,6 +119,8 @@ The tests are in =crdt-durable-test.el=. The most important ones are random:
 - =crdt-test-random= makes edits while crashing and disconnecting everything, then
   checks that no text was lost, duplicated or resurrected.
 - =crdt-test-org-random= merges Org files, and checks that nothing was lost.
+- =crdt-test-phone-random= edits the files on the server and a phone, with a simulated
+  Syncthing in between, and crashes the server in the middle of things.
 - =crdt-test-org-random-network= does the same using a real server, with everybody
   reconnecting at once.
 
