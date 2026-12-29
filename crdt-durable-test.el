@@ -215,8 +215,8 @@
   "Open the offline copy of CLIENT after a crash.
 Don't let it connect if BLOCKED."
   (let ((crdt-offline-directory (crdt-test-client-directory client)))
-    (cl-letf (((symbol-function 'crdt-durable-reconnect) 
-                (lambda (session &rest _) (crdt-durable--schedule-reconnect session))))
+    (cl-letf (((symbol-function 'crdt-durable-reconnect)
+               (lambda (session &rest _) (crdt-durable--schedule-reconnect session))))
       (setf (crdt-test-client-buffer client)
             (crdt-offline-open (crdt-test--url) "shared.org")))
     (setf (crdt-test-client-session client)

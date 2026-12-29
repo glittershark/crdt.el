@@ -95,7 +95,7 @@ Resolving it can change several files, and we want to see all of that."
   seq                        ; number of the edit if it's from the phone
   time                       ; when the phone made it, in that case
   base                       ; number of the version that's based on, unless it was
-                             ; in a conflict file
+                                        ; in a conflict file
   choice)                    ; hash of what was in our conflict file next to it
 
 ;; The user has to choose between TEXT and BASE, which are the same except for
@@ -158,7 +158,7 @@ Resolving it can change several files, and we want to see all of that."
                    when (and (or (not seq) (<= seq last-seq))
                              (file-exists-p (crdt-phone--version-file file number)))
                    collect (crdt-phone--make-version :number number :hash hash :seq seq
-                                                      :time time :base base :choice choice))
+                                                     :time time :base base :choice choice))
           (crdt-phone--file-conflict file)
           (pcase (let ((next (plist-get stored :next)))
                    ;; we crashed while merging this one, see `crdt-phone--merge'
