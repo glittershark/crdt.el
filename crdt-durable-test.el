@@ -1686,6 +1686,170 @@ MUST is a hash table with the words which have to survive. Update that."
   (dolist (word after)
     (unless (or (member word before) (gethash word must)) (puthash word 'added must))))
 
+;;; Tasks
+
+(defun crdt-test--task-request (&rest request)
+  "Send REQUEST, a plist, to the socket, and return the reply."
+  (let* ((reply "")
+         (process (make-network-process
+                   :name "tasks" :family 'local :service (crdt-test--file "tasks")
+                   :coding 'binary :noquery t
+                   :filter (lambda (_ string) (setq reply (concat reply string))))))
+    (unwind-protect
+        (let ((line (concat (json-serialize request) "\n")))
+          ;; it doesn't have to arrive in one piece
+          (process-send-string process (substring line 0 5))
+          (crdt-test--settle 0.01)
+          (process-send-string process (substring line 5))
+          (crdt-test--wait "a reply" (lambda () (string-suffix-p "\n" reply)))
+          (json-parse-string (decode-coding-string reply 'utf-8)
+                             :object-type 'plist :array-type 'list
+                             :false-object nil :null-object nil))
+      (delete-process process))))
+
+(defun crdt-test--tasks ()
+  (let ((files (plist-get (crdt-test--task-request :op "list") :files)))
+    (should (equal (mapcar (lambda (file) (plist-get file :file)) files) '("shared.org")))
+    (plist-get (car files) :tasks)))
+
+(defun crdt-test--task (title)
+  (cl-find title (crdt-test--tasks) :key (lambda (task) (plist-get task :title))
+           :test #'equal))
+
+(defun crdt-test--update-task (title &rest changes)
+  (let ((task (crdt-test--task title)))
+    (apply #'crdt-test--task-request
+           :op "update" :file "shared.org" :id (plist-get task :id)
+           :version (plist-get task :version) changes)))
+
+(cl-defmacro crdt-test--with-tasks ((text) &rest body)
+  "Run BODY with a server sharing TEXT in `buffer', which also has a phone."
+  (declare (indent 1))
+  `(let ((crdt-tasks-todo-keywords
+          '((sequence "TODO" "ACTIVE" "RUNNING" "|" "DONE")
+            (sequence "NEXT" "WAITING" "LATER" "|" "CANCELLED")))
+         (tasks nil))
+     (crdt-test--with-phone (,text)
+       (setq tasks (crdt-tasks-serve crdt-test--phone-session (crdt-test--file "tasks")))
+       (unwind-protect (progn ,@body)
+         (delete-process tasks)))))
+
+(ert-deftest crdt-test-tasks-list ()
+  "Other programs can see what's to be done."
+  (let ((recent (format-time-string "[%F %a 10:00]" (time-subtract nil (* 2 24 3600)))))
+    (crdt-test--with-tasks
+        ((concat "#+title: é\n* TODO [#A] first ♥️ [1/2] :a:b:\n"
+                 "DEADLINE: <2027-03-15 Mon +1m> SCHEDULED: <2027-03-12 Fri +1m>\n"
+                 "* group! [1/3]\n** WAITING\n*** LATER inner\nSCHEDULED: <2027-03-17 Wed 9:05 .+2d>\n"
+                 "** RUNNING other\n"
+                 "* DONE old\nCLOSED: [2020-01-01 Wed 10:00]\n* DONE unknown\n"
+                 "* CANCELLED new\nCLOSED: " recent "\n* NOTYET something\n"))
+      (should
+       (equal (mapcar (lambda (task)
+                        (mapcar (lambda (key) (plist-get task key))
+                                '(:title :state :done :parents :due :closed)))
+                      (crdt-test--tasks))
+              `(("first ♥️ [1/2]" "TODO" nil nil "2027-03-15" nil)
+                ("" "WAITING" nil ("group!") nil nil)
+                ("inner" "LATER" nil ("group!" "") "2027-03-17T09:05" nil)
+                ("other" "RUNNING" nil ("group!") nil nil)
+                ("new" "CANCELLED" t nil nil
+                 ,(concat (substring recent 1 11) "T10:00")))))
+      ;; whatever happens, it keeps working
+      (should (plist-get (crdt-test--task-request :op "nonsense") :error))
+      (should (plist-get (crdt-test--task-request :op "add" :file "x.org" :title "a") :error))
+      (should (= (file-modes (crdt-test--file "tasks")) #o600)))))
+
+(ert-deftest crdt-test-tasks-update ()
+  "Other programs can change tasks, and everybody else gets to see it."
+  (crdt-test--with-tasks
+      ("* a [0/1]\n** TODO [#A] one  :tag:\ntext\n** TODO two\nDEADLINE: <2027-03-15 Mon +1m -2d>\n\n** TODO\n* TODO last")
+    (let ((id (plist-get (crdt-test--task "one") :id)))
+      (should (plist-get (crdt-test--update-task "one" :title "uno\n* TODO dos") :ok))
+      (should (equal (plist-get (crdt-test--task "uno * TODO dos") :id) id)))
+    (crdt-test--update-task "uno * TODO dos" :title "uno" :due "2027-02-01T08:30")
+    (crdt-test--update-task "two" :due "2027-02-02")
+    (crdt-test--update-task "" :title "three")
+    (crdt-test--update-task "last" :due "2027-02-02")
+    (should (equal (crdt-test--buffer-text buffer)
+                   "* a [0/1]\n** TODO [#A] uno  :tag:\nSCHEDULED: <2027-02-01 Mon 08:30>\ntext\n** TODO two\nDEADLINE: <2027-02-02 Tue +1m -2d>\n\n** TODO three\n* TODO last\nSCHEDULED: <2027-02-02 Tue>\n"))
+    (should (plist-get (crdt-test--update-task "uno" :due "2027-02-31") :error))
+    (should (plist-get (crdt-test--update-task "uno" :title " ") :error))
+    (crdt-test--update-task "uno" :due :null)
+    (crdt-test--update-task "last" :done t)
+    (crdt-test--phone-round phone)
+    (should (string-match-p
+             "\\`\\* a \\[0/1]\n\\*\\* TODO \\[#A] uno  :tag:\ntext\n\\(.*\n\\)*\\* DONE last\nCLOSED: \\[[^]]+] SCHEDULED: <2027-02-02 Tue>\n\\'"
+             (crdt-test--phone-text phone)))
+    (let ((task (crdt-test--task "last")))
+      (should (plist-get task :done))
+      (should (plist-get task :closed)))
+    (crdt-test--update-task "last" :done :false)
+    (should (string-suffix-p "* TODO last\nSCHEDULED: <2027-02-02 Tue>\n"
+                             (crdt-test--buffer-text buffer)))
+    ;; parents count what's done
+    (crdt-test--update-task "uno" :done t)
+    (should (string-prefix-p "* a [1/3]\n" (crdt-test--buffer-text buffer)))
+    ;; it's on disk already
+    (crdt-test--close-phone-server)
+    (setq buffer (crdt-test--open-phone-server))
+    (should (string-prefix-p "* a [1/3]\n** DONE [#A] uno" (crdt-test--buffer-text buffer)))))
+
+(ert-deftest crdt-test-tasks-repeat ()
+  "Checking off a repeating task moves it, but only once."
+  (crdt-test--with-tasks
+      ("* TODO again\nSCHEDULED: <2020-01-01 Wed 10:00 +3d>\n* WAITING other\n")
+    (let ((task (crdt-test--task "again")))
+      (dolist (expected '(:ok :error))
+        (should (plist-get (crdt-test--task-request
+                            :op "update" :file "shared.org" :id (plist-get task :id)
+                            :version (plist-get task :version) :done t)
+                           expected))))
+    (let ((text (crdt-test--buffer-text buffer)) (task (crdt-test--task "again")))
+      (should (equal (plist-get task :due) "2020-01-04T10:00"))
+      (should (equal (plist-get task :state) "TODO"))
+      (should (string-match-p "^:LAST_REPEAT: \\[" text))
+      (should (string-match-p "^- State \"DONE\"       from \"TODO\"       \\[.*]$" text))
+      (should-not (string-search "CLOSED" text)))
+    (crdt-test--update-task "other" :done t)
+    (should (string-search "* DONE other\nCLOSED: [" (crdt-test--buffer-text buffer)))))
+
+(ert-deftest crdt-test-tasks-add ()
+  "New tasks go below a certain heading if there is one."
+  (pcase-dolist (`(,before ,after)
+                 '(("" "* TODO new ü\nSCHEDULED: <2027-01-05 Tue>\n")
+                   ("* a\ntext" "* a\ntext\n* TODO new ü\nSCHEDULED: <2027-01-05 Tue>\n")
+                   ("* a\n* Tasks\n** TODO b\n*** c\n\n* d\n"
+                    "* a\n* Tasks\n** TODO b\n*** c\n** TODO new ü\nSCHEDULED: <2027-01-05 Tue>\n\n* d\n")
+                   ("* tasks" "* tasks\n** TODO new ü\nSCHEDULED: <2027-01-05 Tue>\n")))
+    (crdt-test--with-tasks (before)
+      (should (plist-get (crdt-test--task-request :op "add" :file "shared.org"
+                                                  :title "new ü" :due "2027-01-05")
+                         :ok))
+      (should (equal (crdt-test--buffer-text buffer) after))
+      (should (equal (plist-get (crdt-test--task "new ü") :due) "2027-01-05")))))
+
+(ert-deftest crdt-test-tasks-tags ()
+  "Tags are inherited, and tasks can go below any top level heading."
+  (crdt-test--with-tasks
+      ("#+FILETAGS: :f:\n* x\n** s [0/1] :shopping:\n*** TODO a :b:shopping:\n** TODO c\n* List [0/2]   :shopping:\n\n* TODO d :e:\n")
+    (should (equal (mapcar (lambda (task) (cons (plist-get task :title) (plist-get task :tags)))
+                           (crdt-test--tasks))
+                   '(("a" "f" "shopping" "b") ("c" "f") ("d" "f" "e"))))
+    (should (plist-get (crdt-test--task-request :op "add" :file "shared.org" :title "new"
+                                                :heading "list")
+                       :ok))
+    (should (equal (plist-get (crdt-test--task "new") :tags) '("f" "shopping")))
+    (should (string-search "* List [0/2]   :shopping:\n** TODO new\n\n* TODO d"
+                           (crdt-test--buffer-text buffer)))
+    ;; this leaves the space before the tags alone
+    (crdt-test--update-task "new" :done t)
+    (should (string-search "* List [1/1]   :shopping:\n** DONE new\n"
+                           (crdt-test--buffer-text buffer)))
+    (should (plist-get (crdt-test--task-request :op "add" :file "shared.org" :title "new"
+                                                :heading "x y")
+                       :error))))
+
 (ert-deftest crdt-test-phone-random ()
   "Do random things to the shared file and on phones. Nothing may get lost."
   (let* ((seed (string-to-number (or (getenv "CRDT_TEST_SEED") "1")))

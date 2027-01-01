@@ -519,21 +519,25 @@ combining all edits is good enough. PREFER is passed to `crdt-org-merge'."
               :error)
              nil))))
 
+(defun crdt-durable--change-text (text)
+  "Edit the current buffer so that it contains TEXT."
+  (save-restriction
+    (widen)
+    (crdt--without-pending-input
+      (unless (string= text (buffer-substring-no-properties (point-min) (point-max)))
+        (pcase-dolist (`(,message ,deleted)
+                       (crdt-durable--import-messages (crdt-durable--dump) text))
+          (save-excursion
+            (crdt-durable--apply message (crdt--session-local-id crdt--session)))
+          (crdt-durable--record-edit message deleted))))))
+
 (defun crdt-durable--improve-merge (base mine theirs)
   "Replace the current buffer's text by the best way to merge MINE and THEIRS.
 The arguments are like in `crdt-durable--better-merge'. The buffer should already
 contain the changes of both."
   (pcase (crdt-durable--better-merge base mine theirs)
     (`(,text . ,conflicts)
-     (save-restriction
-       (widen)
-       (crdt--without-pending-input
-         (unless (string= text (buffer-substring-no-properties (point-min) (point-max)))
-           (pcase-dolist (`(,message ,deleted)
-                          (crdt-durable--import-messages (crdt-durable--dump) text))
-             (save-excursion
-               (crdt-durable--apply message (crdt--session-local-id crdt--session)))
-             (crdt-durable--record-edit message deleted)))))
+     (crdt-durable--change-text text)
      (when (> conflicts 0)
        (message "%d conflicts in %s, see the CONFLICT headings" conflicts (buffer-name))))))
 
@@ -620,6 +624,10 @@ DELETED is the deleted text. It's either a string with CRDT IDs, or the result o
      (display-warning 'crdt (format "Can't save edits in %s: %s" (buffer-name)
                                     (error-message-string err))
                       :error))))
+
+(defun crdt-durable--flush ()
+  "Make sure that all edits in the current buffer are on disk."
+  (crdt-durable--store-flush (crdt-durable--state-store crdt--durable)))
 
 (defun crdt-durable--stop-session (session)
   "Clean up before SESSION is stopped for good."
@@ -992,13 +1000,16 @@ would merge with the same version, and get in each other's way."
 (define-crdt-message-handler pong ())
 
 ;;;###autoload
-(cl-defun crdt-durable-serve (files &key (port 6530) directory password (name "Server") phones)
+(cl-defun crdt-durable-serve (files &key (port 6530) directory password (name "Server") phones tasks)
   "Share FILES on PORT from a headless Emacs, and never return.
 Keep the state needed for merging offline edits in DIRECTORY. Clients have to
 know PASSWORD, unless it's nil. NAME is the name displayed to them.
 
 PHONES is a list of (NAME . DIRECTORY). Each directory gets a copy of FILES, for
-Syncthing to share with a single phone. See `crdt-phone-add'."
+Syncthing to share with a single phone. See `crdt-phone-add'.
+
+TASKS is the path of a Unix socket for programs which want to know about the TODOs
+in FILES, and to change them. See `crdt-tasks-serve'."
   (setq crdt--headless t)
   (let ((session (crdt-new-session port nil password name '(crdt-write-access-fcaps))))
     (crdt-durable-enable-server session directory)
@@ -1006,6 +1017,7 @@ Syncthing to share with a single phone. See `crdt-phone-add'."
       (crdt-durable-share-file file session))
     (pcase-dolist (`(,name . ,directory) phones)
       (crdt-phone-add session name directory))
+    (when tasks (crdt-tasks-serve session tasks))
     (message "Sharing %d files on port %d" (length files) port)
     ;; During a longer wait, Emacs may run timers many seconds too late if there
     ;; are several of them
@@ -1619,5 +1631,6 @@ Calling this again reconnects, using the new PASSWORD. Return the session."
 (provide 'crdt-durable)
 (require 'crdt-org-merge)
 (require 'crdt-phone)
+(require 'crdt-tasks)
 (require 'crdt-files)
 ;;; crdt-durable.el ends here

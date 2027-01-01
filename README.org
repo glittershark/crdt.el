@@ -4,8 +4,8 @@ This is [[https://code.librehq.com/qhong/crdt.el][crdt.el]] 0.3.11, plus /durabl
 offline, and what they did gets merged once they're back. Everything else works
 like upstream. See "Durable sessions" in [[file:HACKING.org]] for the design.
 
-Most of the changes are in =crdt-durable.el=, =crdt-org-merge.el=, =crdt-phone.el= and
-=crdt-files.el=, which =crdt.el= loads by itself.
+Most of the changes are in =crdt-durable.el=, =crdt-org-merge.el=, =crdt-phone.el=,
+=crdt-tasks.el= and =crdt-files.el=, which =crdt.el= loads by itself.
 
 ** Server
 
@@ -124,6 +124,41 @@ conflict, and is kept up to date. Apps like Bloom can show it. Edit the file as 
   recognize the old version, and merges the edit from there. That's a guess as well: in
   rare cases (deleting a lot in the same edit, for example), what others wrote since then
   is lost.
+
+** Tasks
+
+The server can also tell other programs about the TODOs in Org files, and let them
+change them, for example to show them in a home automation system:
+
+#+begin_src emacs-lisp
+(crdt-durable-serve files ... :tasks "/run/crdt-tasks/socket")
+#+end_src
+
+This is a Unix socket, and there's no password. Whoever can open it may change all files.
+Each request is a JSON object on a single line, and so is its reply:
+
+| Request                                                     | Reply           |
+|-------------------------------------------------------------+-----------------|
+| ={"op": "list"}=                                              | ={"files": [...]}= |
+| ={"op": "add", "file": ..., "title": ...}=                    | ={"ok": true}=    |
+| ={"op": "update", "file": ..., "id": ..., "version": ...}=    | ={"ok": true}=    |
+| anything which didn't work                                  | ={"error": ...}=  |
+
+- A file has a =file= name and =tasks=, which have an =id=, a =version=, and a =title=,
+  =state=, =done=, =parents= (titles), =tags= (with inherited ones), =due= and =closed=. Dates look like =2027-01-31= or
+  =2027-01-31T20:00=, in the server's time zone.
+- =add= can also have a =due= date, and =update= can have a =title=, =due= (may be null) and
+  =done=. What's left out stays the same.
+- An =update= only works if the =version= is still the current one. Otherwise, doing the same
+  thing twice would move a repeating task by two intervals.
+- =due= is the =DEADLINE= if there is one, and =SCHEDULED= otherwise. New dates are
+  =SCHEDULED=. Changing one keeps its repeater.
+- Checking off a task does the same as in Org: it gets a =CLOSED= date, or moves to the next
+  date if it repeats.
+- New tasks go below the top level heading =crdt-tasks-heading=, or to the end of the file. To
+  put one below another top level heading, which has to exist, use =heading= in =add=.
+- Tasks are listed for =crdt-tasks-done-days= days after they were closed.
+- =crdt-tasks-todo-keywords= are the keywords to recognize, in addition to those in the file.
 
 ** Limitations
 
