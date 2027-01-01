@@ -144,7 +144,7 @@ Each request is a JSON object on a single line, and so is its reply:
 | ={"op": "update", "file": ..., "id": ..., "version": ...}=    | ={"ok": true}=    |
 | anything which didn't work                                  | ={"error": ...}=  |
 
-- A file has a =file= name and =tasks=, which have an =id=, a =version=, and a =title=,
+- A file has a =file= name, top level =headings= with a =title= and =tags=, and =tasks=, which have an =id=, a =version=, and a =title=,
   =state=, =done=, =parents= (titles), =tags= (with inherited ones), =due= and =closed=. Dates look like =2027-01-31= or
   =2027-01-31T20:00=, in the server's time zone.
 - =add= can also have a =due= date, and =update= can have a =title=, =due= (may be null) and
@@ -156,7 +156,8 @@ Each request is a JSON object on a single line, and so is its reply:
 - Checking off a task does the same as in Org: it gets a =CLOSED= date, or moves to the next
   date if it repeats.
 - New tasks go below the top level heading =crdt-tasks-heading=, or to the end of the file. To
-  put one below another top level heading, which has to exist, use =heading= in =add=.
+  put one below another top level heading, which has to exist, use =heading= in =add=. It
+  also takes the =state= of the new task, and =tags= to add unless they're inherited.
 - Tasks are listed for =crdt-tasks-done-days= days after they were closed.
 - =crdt-tasks-todo-keywords= are the keywords to recognize, in addition to those in the file.
 

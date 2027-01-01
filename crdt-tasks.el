@@ -110,11 +110,16 @@ They're put at the end of files which don't have one."
 
 (defun crdt-tasks--parse (text)
   "Return the tasks in TEXT, which has CRDT IDs, as a list of plists."
+  (cl-remove-if-not (lambda (heading) (plist-get heading :state))
+                    (crdt-tasks--headings text)))
+
+(defun crdt-tasks--headings (text)
+  "Return all headings in TEXT, which has CRDT IDs, as a list of plists."
   (let* ((keywords (crdt-tasks--keywords text))
          (parsed (crdt-org-merge--parse text))
          (file-tags (crdt-tasks--file-tags text))
          ;; (LEVEL TITLE TAGS), closest first. The tags include inherited ones.
-         ancestors tasks)
+         ancestors headings)
     (unwind-protect
         (dolist (node (cdr parsed))
           (let ((level (crdt-org-merge--level node)))
@@ -128,7 +133,7 @@ They're put at the end of files which don't have one."
                             (append (if ancestors (nth 2 (car ancestors)) file-tags)
                                     (plist-get parts :tags) nil)))
                      (id (crdt-org-merge--id node)))
-                (when (and state id)
+                (when id
                   (let* ((section (crdt-org-merge--parse-section
                                    (crdt-org-merge--section node)))
                          (planning (plist-get section :planning))
@@ -137,18 +142,26 @@ They're put at the end of files which don't have one."
                     (push (list :id (crdt-tasks--hash id)
                                 :version (crdt-tasks--hash
                                           headline (plist-get section :planning-text))
-                                :title title :state state
+                                :level level :title title :state state
                                 :done (and (member state (cdr keywords)) t)
                                 :parents (reverse (mapcar #'cadr ancestors))
                                 :tags tags
                                 :due-kind kind
                                 :due (crdt-tasks--date (cdr (assoc kind planning)))
                                 :closed (crdt-tasks--date (cdr (assoc "CLOSED" planning))))
-                          tasks)))
+                          headings)))
                 (push (list level (crdt-tasks--without-cookies title) tags)
                       ancestors)))))
       (kill-buffer (car parsed)))
-    (nreverse tasks)))
+    (nreverse headings)))
+
+(defun crdt-tasks--top-headings (text)
+  "Return the top level headings in TEXT which have a title."
+  (cl-remove-if-not (lambda (heading)
+                      (and (= (plist-get heading :level) 1)
+                           (not (string-empty-p (crdt-tasks--without-cookies
+                                                 (plist-get heading :title))))))
+                    (crdt-tasks--headings text)))
 
 (defun crdt-tasks--listed-p (task)
   "Whether to tell other programs about TASK."
@@ -173,6 +186,13 @@ They're put at the end of files which don't have one."
     (lambda (buffer)
       (with-current-buffer buffer
         `(:file ,(substring-no-properties crdt--buffer-network-name)
+          :headings
+          ,(vconcat
+            (mapcar
+             (lambda (heading)
+               `(:title ,(crdt-tasks--without-cookies (plist-get heading :title))
+                 :tags ,(vconcat (plist-get heading :tags))))
+             (crdt-tasks--top-headings (crdt-tasks--text))))
           :tasks
           ,(vconcat
             (mapcar
@@ -374,36 +394,53 @@ Org moves the date of a repeating task instead."
              when (and star (equal (crdt-tasks--hash star) id))
              return (line-beginning-position))))
 
+(defun crdt-tasks--new-heading (request inherited)
+  "Return the heading, without stars, of the new task in REQUEST.
+INHERITED are the tags it's going to have anyway. Must be called in an Org buffer."
+  (let* ((open (cl-set-difference org-todo-keywords-1 org-done-keywords :test #'equal))
+         (state (gethash "state" request
+                         (if (member "TODO" open) "TODO" (car org-todo-keywords-1))))
+         (tags (append (gethash "tags" request) nil)))
+    (unless (member state open)
+      (user-error "New tasks can't be %s" state))
+    (dolist (tag tags)
+      (unless (and (stringp tag) (string-match-p "\\`[[:alnum:]_@#%]+\\'" tag))
+        (user-error "Not a tag: %s" tag)))
+    (setq tags (cl-set-difference tags inherited :test #'equal))
+    (concat state " " (crdt-tasks--one-line (gethash "title" request))
+            (and tags (concat " :" (string-join tags ":") ":")))))
+
 (defun crdt-tasks--add (session request)
   "Add a task to SESSION as described by REQUEST, a hash table."
-  (let* ((title (crdt-tasks--one-line (gethash "title" request)))
-         (due (gethash "due" request :null))
-         (heading (gethash "heading" request))
+  (let* ((due (gethash "due" request :null))
          (planning (if (eq due :null) ""
-                     (concat "SCHEDULED: " (crdt-tasks--timestamp due) "\n"))))
+                     (concat "SCHEDULED: " (crdt-tasks--timestamp due) "\n")))
+         (title (gethash "heading" request)))
     (with-current-buffer (crdt-tasks--find-buffer session (gethash "file" request))
-      (let ((text (crdt-tasks--text)))
+      (let* ((text (crdt-tasks--text))
+             (below (cl-find (downcase (or title crdt-tasks-heading))
+                             (crdt-tasks--top-headings text)
+                             :key (lambda (heading)
+                                    (downcase (crdt-tasks--without-cookies
+                                               (plist-get heading :title))))
+                             :test #'equal)))
+        (when (and title (not below))
+          (user-error "There's no top level heading called %s" title))
         (crdt-tasks--replace-text
          text
-         (crdt-tasks--with-org text
-           (let* ((case-fold-search t)
-                  (below (re-search-forward
-                          (concat "^\\* " (regexp-quote (or heading crdt-tasks-heading))
-                                  "\\(?:[ \t]*\\[[0-9]*\\(?:%\\|/[0-9]*\\)\\]\\)*"
-                                  "\\(?:[ \t]+:[^ \t\n]+:\\)?[ \t]*$")
-                          nil t)))
-             (when (and heading (not below))
-               (user-error "There's no top level heading called %s" heading))
-             (if below (org-end-of-subtree t t) (goto-char (point-max)))
-             ;; keep blank lines between this and what follows
-             (skip-chars-backward " \t\n")
-             (unless (bobp)
-               (end-of-line)
-               (if (eobp) (insert "\n") (forward-line)))
-             (insert (if below "** " "* ")
-                     (if (member "TODO" org-todo-keywords-1) "TODO"
-                       (car org-todo-keywords-1))
-                     " " title "\n" planning))))))))
+         (let ((position (and below (crdt-tasks--position text (plist-get below :id)))))
+           (crdt-tasks--with-org text
+             (let ((heading (crdt-tasks--new-heading
+                             request (if below (plist-get below :tags)
+                                       (crdt-tasks--file-tags text)))))
+               (goto-char (or position (point-max)))
+               (when below (org-end-of-subtree t t))
+               ;; keep blank lines between this and what follows
+               (skip-chars-backward " \t\n")
+               (unless (bobp)
+                 (end-of-line)
+                 (if (eobp) (insert "\n") (forward-line)))
+               (insert (if below "** " "* ") heading "\n" planning)))))))))
 
 ;;; The socket
 

@@ -1850,6 +1850,27 @@ MUST is a hash table with the words which have to survive. Update that."
                                                 :heading "x y")
                        :error))))
 
+(ert-deftest crdt-test-tasks-add-options ()
+  "New tasks can have a state and tags, and go below headings which are tasks."
+  (crdt-test--with-tasks ("#+FILETAGS: :f:\n* TODO [#A] Big [0/1] :x:\n** TODO a\n* b\n* \n")
+    (cl-flet ((add (&rest options)
+                (plist-get (apply #'crdt-test--task-request
+                                  :op "add" :file "shared.org" :title "new" options)
+                           :error)))
+      (should (equal (mapcar (lambda (heading)
+                               (cons (plist-get heading :title) (plist-get heading :tags)))
+                             (plist-get (car (plist-get (crdt-test--task-request :op "list")
+                                                        :files))
+                                        :headings))
+                     '(("Big" "f" "x") ("b" "f"))))
+      (should-not (add :heading "big" :state "WAITING" :tags ["x" "y" "f"]))
+      (should-not (add :tags ["z"] :due "2027-03-15"))
+      (should (add :state "DONE"))
+      (should (add :state "nonsense"))
+      (should (add :tags ["a b"]))
+      (should (equal (crdt-test--buffer-text buffer)
+                     "#+FILETAGS: :f:\n* TODO [#A] Big [0/1] :x:\n** TODO a\n** WAITING new :y:\n* b\n* \n* TODO new :z:\nSCHEDULED: <2027-03-15 Mon>\n")))))
+
 (ert-deftest crdt-test-phone-random ()
   "Do random things to the shared file and on phones. Nothing may get lost."
   (let* ((seed (string-to-number (or (getenv "CRDT_TEST_SEED") "1")))
