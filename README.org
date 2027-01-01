@@ -167,7 +167,9 @@ Each request is a JSON object on a single line, and so is its reply:
   character. If two people change the same word in the same moment, they'll have to
   sort it out themselves. This is also what happens in files other than Org.
 - If a heading is moved and mostly rewritten, it isn't recognized. Changes other
-  people made to it end up in a second copy.
+  people made to it end up in a second copy. The same can happen if one person deletes a
+  heading, another one renames and rewrites it, and a third one changes it as well, all of
+  them offline.
 - Statistics cookies like =[1/2]= aren't updated by merging. =C-c #= does that.
 - Undo doesn't know who made a change, so undoing right after a reconnect may undo
   someone else's. (Upstream has this problem as well.)

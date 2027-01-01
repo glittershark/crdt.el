@@ -509,9 +509,10 @@ Everything is found by ID, so other changes made since don't matter."
   "Return (TEXT . NUMBER-OF-CONFLICTS) for the best way to merge MINE and THEIRS.
 Both are versions of BASE. All of them are strings with CRDT IDs. Return nil if
 combining all edits is good enough. PREFER is passed to `crdt-org-merge'."
-  (when (and (crdt-durable--org-p) crdt--site-id
-             ;; otherwise, only one side changed anything
-             (not (string= base theirs)) (not (string= base mine)))
+  ;; Even if one side's text is still the same, its IDs may not be. If somebody
+  ;; changed TODO to DONE and back, the new TODO survives when others delete the
+  ;; heading, and ends up in front of the next one.
+  (when (and (crdt-durable--org-p) crdt--site-id)
     (condition-case err (crdt-org-merge base mine theirs prefer)
       (error (display-warning
               'crdt (format "Can't merge %s by headings: %s"

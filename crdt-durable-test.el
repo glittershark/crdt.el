@@ -588,6 +588,26 @@ in a second copy.")
       (setq start (match-end 0)))
     words))
 
+(defun crdt-test--unrecognizable-p (word base versions)
+  "Whether a heading in BASE with WORD can end up in the result twice.
+One of VERSIONS deleted it, and another one changed its title. Keeping the latter
+restores it as new text, so if somebody else changed the original, there's no
+telling that it's the same."
+  (cl-some
+   (lambda (heading)
+     (let ((title (crdt-test--words (car (split-string heading "\n"))))
+           (words (crdt-test--words heading))
+           (all (mapcar #'crdt-test--words versions)))
+       (and (member word words)
+            (cl-some (lambda (version)
+                       (not (cl-intersection words version :test #'equal)))
+                     all)
+            (cl-some (lambda (version)
+                       (and (member word version)
+                            (not (cl-subsetp title version :test #'equal))))
+                     all))))
+   (split-string base "^\\*+ " t)))
+
 (defun crdt-test--check-words (base result versions)
   "Check that no word from VERSIONS of BASE is missing in RESULT, or duplicated."
   (let* ((in-result (crdt-test--words result))
@@ -611,7 +631,8 @@ in a second copy.")
                    (lambda (word)
                      (<= (cl-count word without-conflicts :test #'equal)
                          ;; moving things around may have done this earlier
-                         (max 1 (cl-count word in-base :test #'equal))))
+                         (max (if (crdt-test--unrecognizable-p word base versions) 2 1)
+                              (cl-count word in-base :test #'equal))))
                    without-conflicts)))))
 
 (defun crdt-test--edited-version (base)
@@ -1001,6 +1022,45 @@ with the variable `answer', where nil means to quit."
   "Crash CLIENT and start it again, so that it has to use its journal."
   (crdt-test--crash client)
   (crdt-test--restart client))
+
+(ert-deftest crdt-test-org-changed-back ()
+  "Retyping the same text doesn't leave it behind when somebody else deletes it."
+  (dolist (order '((change delete) (delete change)))
+    (crdt-test--with-server ("* TODO a\ntext\n* TODO b\n")
+      (let ((clients (mapcar (lambda (name) (cons name (crdt-test--new-client (symbol-name name))))
+                             '(change delete))))
+        (pcase-dolist (`(,_ . ,client) clients) (crdt-test--disconnect client))
+        (crdt-test--replace (alist-get 'change clients) "TODO" "DONE")
+        (crdt-test--replace (alist-get 'change clients) "DONE" "TODO")
+        (crdt-test--replace (alist-get 'delete clients) "* TODO a\ntext\n" "")
+        (dolist (name order)
+          (let ((client (alist-get name clients)))
+            (crdt-test--reconnect client)
+            (crdt-test--converge (list client))))
+        (should (equal (crdt-test--converge (mapcar #'cdr clients)) "* TODO b\n"))))))
+
+(ert-deftest crdt-test-org-deleted-and-renamed ()
+  "If one deletes a heading, one renames it, and one edits it, nothing is lost."
+  (pcase-dolist
+      (`(,order ,expected)
+       '(((rename edit delete) "* TODO new\n1 two\nmore\nedit\n* TODO b\n")
+         ((delete edit rename) "* TODO new\n1 two\nmore\nedit\n* TODO b\n")
+         ;; the last one can't know that it's the same heading
+         ((delete rename edit) "* TODO a\none two\nedit\n* TODO new\n1 two\nmore\n* TODO b\n")))
+    (crdt-test--with-server ("* TODO a\none two\n* TODO b\n")
+      (let ((clients (mapcar (lambda (name) (cons name (crdt-test--new-client (symbol-name name))))
+                             '(delete rename edit))))
+        (pcase-dolist (`(,_ . ,client) clients) (crdt-test--disconnect client))
+        (crdt-test--replace (alist-get 'delete clients) "* TODO a\none two\n" "")
+        (crdt-test--replace (alist-get 'rename clients) "two\n" "two\nmore\n")
+        (crdt-test--replace (alist-get 'rename clients) "one" "1")
+        (crdt-test--replace (alist-get 'rename clients) "TODO a" "TODO new")
+        (crdt-test--replace (alist-get 'edit clients) "two\n" "two\nedit\n")
+        (dolist (name order)
+          (let ((client (alist-get name clients)))
+            (crdt-test--reconnect client)
+            (crdt-test--converge (list client))))
+        (should (equal (crdt-test--converge (mapcar #'cdr clients)) expected))))))
 
 (ert-deftest crdt-test-org-random-network ()
   "Make random edits to an Org file while offline, and reconnect all at once."
